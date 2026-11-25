@@ -4596,7 +4596,7 @@ function pkgDir() {
   return process.cwd();
 }
 function currentVersion() {
-  if ("0.2.28") return "0.2.28";
+  if ("0.2.29") return "0.2.29";
   try {
     const pkg = JSON.parse((0, import_node_fs2.readFileSync)((0, import_node_path3.join)(pkgDir(), "package.json"), "utf8"));
     return pkg.version ?? "0.0.0-dev";
@@ -5052,6 +5052,7 @@ var plugin_default = {
     };
     try {
       root.inject(["webServer"], (scoped) => {
+        let teardown;
         try {
           let rescanning = null;
           const rescan = () => {
@@ -5343,14 +5344,45 @@ var plugin_default = {
               return null;
             }
           };
+          const routeDisposers = [];
+          let autoTimer = null;
+          let tornDown = false;
+          scoped.effect(() => () => teardown?.());
+          const addRoute = (route) => {
+            routeDisposers.push(scoped.webServer.register(route));
+          };
           let disposeUpgrade = claimUpgrade();
           const healRoutes = setInterval(() => {
-            if (holdsUpgrade()) return;
-            log("warn", `upgrade route ${PET_PATH} went missing, re-claiming`);
-            disposeUpgrade = claimUpgrade();
+            try {
+              if (holdsUpgrade()) return;
+              log("warn", `upgrade route ${PET_PATH} went missing, re-claiming`);
+              disposeUpgrade = claimUpgrade();
+            } catch (err) {
+              clearInterval(healRoutes);
+              log("warn", `upgrade route healing stopped: ${err.message}`);
+            }
           }, 5e3);
           healRoutes.unref?.();
-          scoped.webServer.register({
+          teardown = () => {
+            if (tornDown) return;
+            tornDown = true;
+            clearInterval(healRoutes);
+            disposeUpgrade?.();
+            disposeUpgrade = null;
+            for (const dispose of routeDisposers.splice(0).reverse()) {
+              try {
+                dispose();
+              } catch {
+              }
+            }
+            pet.close();
+            hub = null;
+            if (autoTimer) {
+              clearTimeout(autoTimer);
+              autoTimer = null;
+            }
+          };
+          addRoute({
             kind: "exact",
             path: "/coopanion/update",
             handler: async (req, res) => {
@@ -5368,7 +5400,7 @@ var plugin_default = {
               res.end(JSON.stringify({ ok: false, error: "use GET for the UI or POST for the update" }));
             }
           });
-          scoped.webServer.register({
+          addRoute({
             kind: "exact",
             path: "/coopanion/do-update",
             handler: async (_req, res) => {
@@ -5386,7 +5418,7 @@ var plugin_default = {
               log("warn", `self-update failed: ${result.error}`);
             }
           }
-          scoped.webServer.register({
+          addRoute({
             kind: "exact",
             path: "/coopanion/status",
             handler: (req, res) => {
@@ -5418,7 +5450,7 @@ var plugin_default = {
               }));
             }
           });
-          scoped.webServer.register({
+          addRoute({
             kind: "exact",
             path: "/coopanion/forward",
             handler: (req, res) => {
@@ -5453,7 +5485,7 @@ var plugin_default = {
               });
             }
           });
-          scoped.webServer.register({
+          addRoute({
             kind: "exact",
             path: "/coopanion/sessions",
             handler: (_req, res) => {
@@ -5465,7 +5497,7 @@ var plugin_default = {
               }));
             }
           });
-          scoped.webServer.register({
+          addRoute({
             kind: "exact",
             path: "/coopanion/owner",
             handler: (req, res) => {
@@ -5512,7 +5544,7 @@ var plugin_default = {
               });
             }
           });
-          scoped.webServer.register({
+          addRoute({
             kind: "exact",
             path: "/coopanion/check-update",
             handler: async (_req, res) => {
@@ -5532,7 +5564,6 @@ var plugin_default = {
               res.end(JSON.stringify(result));
             }
           });
-          let autoTimer = null;
           const schedule = () => {
             autoTimer = setTimeout(async () => {
               try {
@@ -5558,22 +5589,13 @@ var plugin_default = {
             autoTimer.unref?.();
           };
           if (AUTO_CHECK_ENABLED) schedule();
-          scoped.effect(() => () => {
-            clearInterval(healRoutes);
-            disposeUpgrade?.();
-            pet.close();
-            hub = null;
-            if (autoTimer) {
-              clearTimeout(autoTimer);
-              autoTimer = null;
-            }
-          });
           log("info", `bridge listening on ${PET_PATH}`);
           const listening = probeListeningAddress(scoped.webServer);
           logLine("routes-registered", { petPath: PET_PATH, address: listening });
           debug("apply-done", { petPath: PET_PATH, hasWebServer: true });
           void rescan();
         } catch (err) {
+          teardown?.();
           logLine("webserver-init-failed", { error: err.message });
         }
       });
