@@ -66,6 +66,12 @@ export interface PetHubOptions {
    */
   answer?(id: string, decision?: 'allowed-once' | 'rejected' | 'cancelled', answers?: Array<{ id: string; selected: string[]; custom?: string }>): boolean;
   log(level: 'info' | 'warn', text: string): void;
+  /**
+   * The pet's socket went away (closed, crashed, or was replaced by a reconnect). The Host uses
+   * this to hand any prompt the pet was holding back to the desktop immediately, instead of
+   * leaving the turn stalled until the TTL runs out.
+   */
+  onClose?(): void;
   /** The upgrade handler of another server, when the caller owns one (tests, embedding). */
   server?: WebSocketServer;
 }
@@ -295,7 +301,10 @@ export class PetHub {
       }
     });
     ws.on('close', () => {
-      if (this.connection === ws) this.connection = null;
+      if (this.connection === ws) {
+        this.connection = null;
+        this.opts.onClose?.();
+      }
     });
     ws.on('error', (err: Error) => this.opts.log('warn', `pet socket error: ${err.message}`));
   }

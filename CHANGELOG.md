@@ -2,9 +2,12 @@
 
 ## 0.2.29 — 未发布
 
-- **修掉热重载时的 `duplicate exact route "/coopanion/update"`**：`webServer.register()` 返回的 disposer 现在全部保存（7 条 exact 路由 + pet 的 upgrade 路由），激活结束时一起归还给 Host；清理 effect 提前到第一条路由之前注册，初始化失败也会执行
+- **适配 DSH 0.3.0 的鉴权默认值（`WebRoute.auth` / `WebUpgradeRoute.auth` 默认 `required`，issue [#21](https://github.com/blacksunshy/coopanion-connector-dsh/issues/21)）**：0.3.0 起不带 `auth` 的路由一律按 `required` 处理，没有浏览器 cookie 的请求全部 401。本插件服务的都是 Host 本机端点——桌宠的 WebSocket 升级、面板 HTML、`status` / `sessions` / `forward` / `owner` / `check-update` / `do-update`——现在逐条显式声明 `auth: 'anonymous'`，升级后桌宠与面板不再被自己的 Host 挡在门外
+- **修掉热重载时的 `duplicate exact route "/coopanion/update"`**：`webServer.register()` 返回的 disposer 现在全部保存（7 条 exact 路由 + pet 的 upgrade 路由），激活结束时倒序归还给 Host；清理 effect 提前到第一条路由之前注册，初始化失败也会执行
 - **修掉由此引发的宿主崩溃**：`healRoutes` 定时器在 scoped context 失活后不再抛未捕获异常（此前会让 `dsh-app-boot` 以 exit 7 结束整个 Host）
-- 测试：`tsc --noEmit` 通过；`vitest` 127 passed，新增回归测试（同一张 Host 路由表上连续 `apply` 两次，第一次清理后路由表为空、第二次能重新挂满）；另有一条 `auto-follow` 测试在**未打补丁的 main** 上同样失败，与本补丁无关。`dist/index.cjs` 已按当前 main 源码重建，`verify:dist` 通过
+- **会话列表不再静默为空**：`sessionController.list()` 在 0.3.0 接受 `(cursor, signal)`，插件此前只传一个参数；`workspaceRegistry.list()` 也已从数组变成异步流，同步 `for…of` 直接抛错并被 `catch {}` 吞掉，桌宠只看到本进程 attach 过的会话。现在传 `AbortController().signal`，并用 `collectListedWorkspaces()` 同时兼容数组与流（首帧无 `sessionIds`、流结束或 200ms 预算到点即停），失败通过 `log('rescan-list-failed')` 报出来而不是消失
+- **接管审批的等待时间缩短并可配置（issue [#20](https://github.com/blacksunshy/coopanion-connector-dsh/issues/20)）**：桌宠接管 `approval/request` / `user-questions/request` 期间，DSH 主界面看不到卡片；原来最长要等 5 分钟才交回桌面。现在默认 2 分钟（可用环境变量 `COOPANION_ASK_TTL_MS` 覆盖，夹在 15 秒～30 分钟之间）；并且**桌宠连接一旦断开，正在等的提问立刻交回桌面**，不再空等到超时
+- 测试：`tsc --noEmit` 通过；`vitest` **130 passed**（新增「升级路由声明 anonymous」「7 条面板路由全部 anonymous」两条 + PR #19 的热重载回归测试）；`dist/index.cjs` 已重建，`verify:dist` 通过
 
 ## 0.2.28 — 已发布（GitHub Release）
 

@@ -4070,7 +4070,10 @@ var PetHub = class {
       }
     });
     ws.on("close", () => {
-      if (this.connection === ws) this.connection = null;
+      if (this.connection === ws) {
+        this.connection = null;
+        this.opts.onClose?.();
+      }
     });
     ws.on("error", (err) => this.opts.log("warn", `pet socket error: ${err.message}`));
   }
@@ -4704,6 +4707,11 @@ async function performUpdate() {
 
 // src/plugin.ts
 var LOOPBACK = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\])(:\d+)?$/i;
+function resolveAskTtl(raw) {
+  const parsed = raw === void 0 ? Number.NaN : Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 2 * 60 * 1e3;
+  return Math.min(Math.max(parsed, 15e3), 30 * 60 * 1e3);
+}
 var PLUGIN_NAME = "coopanion-connector-dsh";
 var AUTO_CHECK_INTERVAL_MS = 30 * 60 * 1e3;
 var AUTO_CHECK_INITIAL_DELAY_MS = 30 * 1e3;
@@ -4844,14 +4852,18 @@ function buildUserMessage(text, template, factoryOverride = factory ?? null) {
   }
   return { id: (0, import_node_crypto.randomUUID)(), role: "user", content: [{ type: "text", text }], source: { kind: "user" } };
 }
-async function listSessionsFromHost(controller) {
+async function listSessionsFromHost(controller, onFailure) {
   const list = controller?.list;
-  if (typeof list !== "function") return [];
+  if (typeof list !== "function") {
+    onFailure?.("sessionController.list is unavailable; the pet only sees conversations this process attached");
+    return [];
+  }
   try {
-    const answer = await list.call(controller, {});
+    const answer = await list.call(controller, {}, new AbortController().signal);
     const items = answer?.items;
     return Array.isArray(items) ? items : [];
-  } catch {
+  } catch (err) {
+    onFailure?.(`sessionController.list failed: ${err.message}`);
     return [];
   }
 }
@@ -4859,18 +4871,48 @@ function titleOfRow(row) {
   const title = row.projections?.values?.title;
   return typeof title === "string" ? title : "";
 }
+async function collectListedWorkspaces(listed, budgetMs = 200) {
+  if (Array.isArray(listed)) return listed;
+  if (listed === null || typeof listed?.[Symbol.asyncIterator] !== "function") return [];
+  const rows = [];
+  const iterator = listed[Symbol.asyncIterator]();
+  const deadline = Date.now() + budgetMs;
+  try {
+    for (; ; ) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const next = await Promise.race([
+        iterator.next(),
+        new Promise((resolve2) => {
+          const timer = setTimeout(() => resolve2("deadline"), remaining);
+          timer.unref?.();
+        })
+      ]);
+      if (next === "deadline") break;
+      if (next.done === true) break;
+      const row = next.value;
+      if (!Array.isArray(row?.sessionIds)) break;
+      rows.push(row);
+    }
+  } finally {
+    void iterator.return?.(void 0);
+  }
+  return rows;
+}
 async function rescanExistingSessions(scoped, agents, log) {
   try {
     const controller = scoped.get("sessionController");
     const registry = scoped.get("workspaceRegistry");
     const ids = /* @__PURE__ */ new Set();
-    const rows = await listSessionsFromHost(controller);
+    const rows = await listSessionsFromHost(controller, (message) => {
+      log("rescan-list-failed", { message });
+    });
     for (const row of rows) {
       const id = String(row.sessionId ?? "");
       if (id) ids.add(id);
     }
     try {
-      for (const workspace of registry?.list?.() ?? []) {
+      for (const workspace of await collectListedWorkspaces(registry?.list?.())) {
         for (const id of workspace.sessionIds ?? []) if (id) ids.add(id);
       }
     } catch {
@@ -5066,8 +5108,13 @@ var plugin_default = {
             });
             return rescanning;
           };
-          const ASK_TTL_MS = 5 * 60 * 1e3;
+          const ASK_TTL_MS = resolveAskTtl(process.env.COOPANION_ASK_TTL_MS);
           const pendingAsks = /* @__PURE__ */ new Map();
+          const handBackPendingAsks = (reason2) => {
+            if (pendingAsks.size === 0) return;
+            log("info", `handing ${pendingAsks.size} pending prompt(s) back to the desktop: ${reason2}`);
+            for (const pending2 of [...pendingAsks.values()]) pending2.resolve(void 0);
+          };
           const askPet = (kind, frame, signal) => {
             if (!hub || !hub.boundState || !hub.capabilities.has("answers")) return Promise.resolve(void 0);
             const petHub = hub;
@@ -5100,6 +5147,7 @@ var plugin_default = {
             });
           };
           const pet = new PetHub({
+            onClose: () => handBackPendingAsks("pet disconnected"),
             welcome: () => {
               const facts = agents.facts();
               if (!facts) {
@@ -5318,7 +5366,7 @@ var plugin_default = {
           let lastCheck = null;
           let lastNotifiedVersion = null;
           const UPGRADE_OWNER = `coopanion-${Math.random().toString(36).slice(2)}`;
-          const upgradeRoute = { path: PET_PATH, handler: allowed(pet.upgrade), owner: UPGRADE_OWNER };
+          const upgradeRoute = { path: PET_PATH, auth: "anonymous", handler: allowed(pet.upgrade), owner: UPGRADE_OWNER };
           const upgradeTable = () => {
             const table = scoped.webServer.upgrades;
             return table instanceof Map ? table : null;
@@ -5349,7 +5397,7 @@ var plugin_default = {
           let tornDown = false;
           scoped.effect(() => () => teardown?.());
           const addRoute = (route) => {
-            routeDisposers.push(scoped.webServer.register(route));
+            routeDisposers.push(scoped.webServer.register({ auth: "anonymous", ...route }));
           };
           let disposeUpgrade = claimUpgrade();
           const healRoutes = setInterval(() => {
