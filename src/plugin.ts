@@ -365,11 +365,17 @@ async function listSessionsFromHost(
   controller: unknown,
   onFailure?: (message: string) => void,
 ): Promise<ListedSessionRow[]> {
-  const list = (controller as { list?: unknown } | undefined)?.list;
+  if (!controller) {
+    // `sessionController` is injected *after* the plugin's apply runs, so the rescan at startup
+    // lands here every time on a healthy Host. That is ordering, not a failure: the rescan is
+    // repeated once the pet connects (and again on demand), by which point the service exists.
+    // Reporting it as a failure just put a scary line in the log on every boot.
+    return [];
+  }
+  const list = (controller as { list?: unknown }).list;
   if (typeof list !== 'function') {
-    // A Host that exposes no list still costs the pet the extra rows, but silently: the history
-    // that made `sessionIds` zero is exactly what made this take a day to find.
-    onFailure?.('sessionController.list is unavailable; the pet only sees conversations this process attached');
+    // The controller is present but has no list: a genuinely older Host, worth one line.
+    onFailure?.('sessionController is present but exposes no list(); the pet only sees conversations this process attached');
     return [];
   }
   try {
@@ -1385,7 +1391,18 @@ export default {
               res.end(JSON.stringify({ ok: false, error: 'body must be {"id":"<session-id>","pin":true|false}' }));
               return;
             }
-            const moved = pin ? agents.setOwner(id) : agents.forceOwner(id);
+            let moved: boolean;
+            if (pin) {
+              moved = agents.setOwner(id);
+            } else if (id === agents.ownerSession) {
+              // Already the owner: `pin:false` means "unpin", but forceOwner treats a same-id move
+              // as a no-op and refuses. Clear the pin directly so the HTTP API can undo a pin on the
+              // current conversation without having to bounce through another one first (issue #20).
+              agents.clearPin();
+              moved = true;
+            } else {
+              moved = agents.forceOwner(id);
+            }
             if (!moved) {
               res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' });
               res.end(JSON.stringify({

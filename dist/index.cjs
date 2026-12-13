@@ -4599,7 +4599,7 @@ function pkgDir() {
   return process.cwd();
 }
 function currentVersion() {
-  if ("0.2.29") return "0.2.29";
+  if ("0.2.30") return "0.2.30";
   try {
     const pkg = JSON.parse((0, import_node_fs2.readFileSync)((0, import_node_path3.join)(pkgDir(), "package.json"), "utf8"));
     return pkg.version ?? "0.0.0-dev";
@@ -4853,9 +4853,12 @@ function buildUserMessage(text, template, factoryOverride = factory ?? null) {
   return { id: (0, import_node_crypto.randomUUID)(), role: "user", content: [{ type: "text", text }], source: { kind: "user" } };
 }
 async function listSessionsFromHost(controller, onFailure) {
-  const list = controller?.list;
+  if (!controller) {
+    return [];
+  }
+  const list = controller.list;
   if (typeof list !== "function") {
-    onFailure?.("sessionController.list is unavailable; the pet only sees conversations this process attached");
+    onFailure?.("sessionController is present but exposes no list(); the pet only sees conversations this process attached");
     return [];
   }
   try {
@@ -5572,7 +5575,15 @@ var plugin_default = {
                   res.end(JSON.stringify({ ok: false, error: 'body must be {"id":"<session-id>","pin":true|false}' }));
                   return;
                 }
-                const moved = pin ? agents.setOwner(id) : agents.forceOwner(id);
+                let moved;
+                if (pin) {
+                  moved = agents.setOwner(id);
+                } else if (id === agents.ownerSession) {
+                  agents.clearPin();
+                  moved = true;
+                } else {
+                  moved = agents.forceOwner(id);
+                }
                 if (!moved) {
                   res.writeHead(409, { "content-type": "application/json; charset=utf-8" });
                   res.end(JSON.stringify({

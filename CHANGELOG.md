@@ -1,6 +1,12 @@
 # 更新说明
 
-## 0.2.29 — 未发布
+## 0.2.30 — 未发布
+
+- **HTTP 可直接"原地取消固定"**：`POST /coopanion/owner {"id":"<当前会话>","pin":false}` 以前返回 409（`forceOwner` 把"移到同一个会话"当无效操作拒绝），导致只有先切到别的会话才能取消固定。现在对当前 owner 发 `pin:false` 会直接 `clearPin()` 并返回 200，桌宠面板与外部 HTTP 调用都能一步取消固定
+- **启动日志不再出现误导性的 `rescan-list-failed`**：`sessionController` 是在插件 `apply` 之后才注入的，启动那一次重扫必然拿不到它；以前把它当成"列表不可用"报警，实际上随后桌宠连接时会重扫并成功。现在区分情况：服务尚未注入（正常时序）静默跳过，只有"服务在但没有 `list()`"才记一行
+- 测试：`tsc --noEmit` 通过；`vitest` 130 passed；`dist/index.cjs` 已重建，`verify:dist` 通过
+
+## 0.2.29 — 已发布
 
 - **适配 DSH 0.3.0 的鉴权默认值（`WebRoute.auth` / `WebUpgradeRoute.auth` 默认 `required`，issue [#21](https://github.com/blacksunshy/coopanion-connector-dsh/issues/21)）**：0.3.0 起不带 `auth` 的路由一律按 `required` 处理，没有浏览器 cookie 的请求全部 401。本插件服务的都是 Host 本机端点——桌宠的 WebSocket 升级、面板 HTML、`status` / `sessions` / `forward` / `owner` / `check-update` / `do-update`——现在逐条显式声明 `auth: 'anonymous'`，升级后桌宠与面板不再被自己的 Host 挡在门外
 - **修掉热重载时的 `duplicate exact route "/coopanion/update"`**：`webServer.register()` 返回的 disposer 现在全部保存（7 条 exact 路由 + pet 的 upgrade 路由），激活结束时倒序归还给 Host；清理 effect 提前到第一条路由之前注册，初始化失败也会执行
