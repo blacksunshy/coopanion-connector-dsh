@@ -32,22 +32,32 @@ afterEach(async () => {
 function fakeContext(services: Record<string, unknown> = {}): {
   ctx: unknown;
   upgrade: (path: string) => (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+  /** Every upgrade route as it was handed to the Host, so its admission rule is observable. */
+  upgradeRoutes: Array<{ path: string; auth?: unknown }>;
+  /** Every ordinary route as it was handed to the Host, in registration order. */
+  routes: Array<{ kind: string; path: string; auth?: unknown }>;
   agents: Map<string, { session: { id: string; cwd?: string; parent?: unknown }; followup(message: unknown): void; injected: unknown[] }>;
   listeners: Map<string, Array<(...args: unknown[]) => void>>;
 } {
   const upgrades = new Map<string, (req: IncomingMessage, socket: Duplex, head: Buffer) => void>();
+  const upgradeRoutes: Array<{ path: string; auth?: unknown }> = [];
+  const routes: Array<{ kind: string; path: string; auth?: unknown }> = [];
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
   const agents = new Map<string, { session: { id: string; cwd?: string; parent?: unknown }; followup(message: unknown): void; injected: unknown[] }>();
   const ctx = {
     inject(names: string[], callback: (scoped: unknown) => void) {
       const scoped = {
         webServer: {
-          registerUpgrade(route: { path: string; handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void }) {
+          registerUpgrade(route: { path: string; handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void; auth?: unknown }) {
+            upgradeRoutes.push(route);
             upgrades.set(route.path, route.handler);
             return () => upgrades.delete(route.path);
           },
-          register() {
-            return () => {};
+          register(route: { kind: string; path: string; auth?: unknown }) {
+            routes.push(route);
+            return () => {
+              routes.splice(routes.indexOf(route), 1);
+            };
           },
         },
         effect(callback: () => void | (() => void)) {
@@ -73,7 +83,7 @@ function fakeContext(services: Record<string, unknown> = {}): {
       for (const listener of listeners.get(event) ?? []) listener(...args);
     },
   };
-  return { ctx, upgrade: (path) => upgrades.get(path)!, agents, listeners };
+  return { ctx, upgrade: (path) => upgrades.get(path)!, upgradeRoutes, routes, agents, listeners };
 }
 
 /** Loads the plugin against a fake context and a real socket. */
@@ -81,9 +91,11 @@ async function loaded(services: Record<string, unknown> = {}): Promise<{
   emit: (event: string, ...args: unknown[]) => void;
   listeners: Map<string, Array<(...args: unknown[]) => void>>;
   agents: ReturnType<typeof fakeContext>['agents'];
+  upgradeRoutes: ReturnType<typeof fakeContext>['upgradeRoutes'];
+  routes: ReturnType<typeof fakeContext>['routes'];
   connect: () => Promise<{ socket: WebSocket; frames: Array<Record<string, unknown>>; send: (frame: unknown) => void }>;
 }> {
-  const { ctx, upgrade, agents, listeners } = fakeContext(services);
+  const { ctx, upgrade, agents, listeners, upgradeRoutes, routes } = fakeContext(services);
   (plugin as { apply(ctx: unknown): void }).apply(ctx);
   const handler = upgrade(PET_PATH);
   expect(handler).toBeTypeOf('function');
@@ -96,7 +108,10 @@ async function loaded(services: Record<string, unknown> = {}): Promise<{
   return {
     emit: (ctx as { emit(event: string, ...args: unknown[]): void }).emit,
     listeners,
-    agents,    connect: async () => {
+    agents,
+    upgradeRoutes,
+    routes,
+    connect: async () => {
       const socket = new WebSocket(`ws://127.0.0.1:${port}${PET_PATH}`);
       const frames: Array<Record<string, unknown>> = [];
       socket.on('message', (data) => frames.push(JSON.parse(data.toString()) as Record<string, unknown>));
@@ -877,5 +892,35 @@ describe('what a person\'s line becomes', () => {
   it('reads a message whose content is one plain string', () => {
     expect(messageText({ role: 'user', content: '你好' })).toBe('你好');
     expect(messageText(null)).toBe('');
+  });
+});
+
+/**
+ * 0.3.0 made `required` the default admission rule for every route, so a route registered without
+ * saying anything started answering 401. Everything this plugin serves is Host-local, which is why
+ * each row declares `anonymous` — losing one of these silently kills the pet, the panel or the
+ * update check on the next upgrade.
+ */
+describe('route admission on a Host that defaults to required', () => {
+  it('claims the pet upgrade route as anonymous', async () => {
+    const { upgradeRoutes } = await loaded();
+    expect(upgradeRoutes).toHaveLength(1);
+    expect(upgradeRoutes[0]).toMatchObject({ path: PET_PATH, auth: 'anonymous' });
+  });
+
+  it('registers every panel route as anonymous', async () => {
+    const { routes } = await loaded();
+    expect(routes.map((route) => route.path)).toEqual(
+      expect.arrayContaining([
+        '/coopanion/update',
+        '/coopanion/do-update',
+        '/coopanion/check-update',
+        '/coopanion/status',
+        '/coopanion/forward',
+        '/coopanion/sessions',
+        '/coopanion/owner',
+      ]),
+    );
+    expect(routes.filter((route) => route.auth !== 'anonymous')).toEqual([]);
   });
 });

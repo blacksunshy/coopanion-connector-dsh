@@ -1,5 +1,12 @@
 # 更新说明
 
+## 0.2.29 — 未发布
+
+- **适配 DSH 0.3.0 的鉴权默认值（`WebRoute.auth` / `WebUpgradeRoute.auth` 默认 `required`）**：0.3.0 起不带 `auth` 的路由一律按 `required` 处理，没有浏览器 cookie 的请求全部 401。本插件服务的都是 Host 本机端点——桌宠的 WebSocket 升级、面板 HTML、`status` / `sessions` / `forward` / `owner` / `check-update` / `do-update`——现在逐条显式声明 `auth: 'anonymous'`，升级后桌宠与面板不再被自己的 Host 挡在门外
+- **路由 disposer 不再丢弃**：`webServer.register()` 的返回值此前被忽略，插件只在卸载时拆 WebSocket 升级路由。DSH 0.3.0 里这会导致「卸载 → 重新 apply」在第一条 `register` 上抛 `duplicate exact route "/coopanion/update"`，整个 apply 中止、新路由一条都没装上（旧路由返回 401，看起来像鉴权没修好）。现在所有 disposer 收在 `disposeRoutes` 里，随 effect 一起释放
+- **会话列表不再静默为空**：`sessionController.list()` 在 0.3.0 接受 `(cursor, signal)`，插件此前只传一个参数；`workspaceRegistry.list()` 也已从数组变成异步流，同步 `for…of` 直接抛错并被 `catch {}` 吞掉，桌宠只看到本进程 attach 过的会话。现在传 `AbortController().signal`，并用 `collectListedWorkspaces()` 同时兼容数组与流（首帧无 `sessionIds`、流结束或 200ms 预算到点即停），失败通过 `log('rescan-list-failed')` 报出来而不是消失
+- 测试：`tsc --noEmit` 通过；`vitest` **129 passed**（新增「升级路由声明 anonymous」「7 条面板路由全部 anonymous」两条）；`dist/index.cjs` 已重建，`verify:dist` 通过
+
 ## 0.2.28 — 已发布（GitHub Release）
 
 - **`turn-end` 的占用数字改读 DSH 自己的 `contextPressure`（issue [#17](https://github.com/blacksunshy/coopanion-connector-dsh/issues/17)）**：此前读 `tokenMeter.measure().totalTokens`，那是会话原始 transcript 的长度。代理模型在上游折叠历史时，transcript 会比实际发出的 prompt 长得多——实测 1.36M tokens 对 1M 窗口、真实占用只有 12.5%，桌宠据此把刚开的会话交接掉了。现在优先取 `contextPressure(session).projectedTokens`（DSH 自己决定压缩时用的就是它），只有旧 Host 没有 `contextPressure` 时才退回 `measure()`

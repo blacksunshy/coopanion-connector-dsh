@@ -28,6 +28,13 @@ import { checkUpdate, currentVersion, performUpdate, type CheckUpdateResult } fr
 /** Kept for the Host's own checks; a person's message may quote the pet's name in either language. */
 const LOOPBACK = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\])(:\d+)?$/i;
 
+/**
+ * DSH's per-route admission rule. 0.3.0 made "required" the default, so a route that used to be
+ * reachable without a browser cookie started answering 401 to the pet, the panel and the update
+ * check alike. Host-local endpoints declare `anonymous` explicitly.
+ */
+type WebAuthRule = 'anonymous' | 'required' | ((request: unknown) => 'anonymous' | 'required' | 'deny');
+
 interface DshContext {
   inject(services: string[], callback: (scoped: DshContext) => void): void;
   effect(callback: () => void | (() => void)): void;
@@ -35,8 +42,17 @@ interface DshContext {
   get(name: string): unknown;
   logger?: { info(text: string): void; warn(text: string): void };
   webServer?: {
-    registerUpgrade(route: { path: string; handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void }): () => void;
-    register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: IncomingMessage, res: DshResponse) => void | Promise<void> }): () => void;
+    registerUpgrade(route: {
+      path: string;
+      handler: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+      auth?: WebAuthRule;
+    }): () => void;
+    register(route: {
+      kind: 'exact' | 'prefix';
+      path: string;
+      handler: (req: IncomingMessage, res: DshResponse) => void | Promise<void>;
+      auth?: WebAuthRule;
+    }): () => void;
   };
 }
 
@@ -331,16 +347,27 @@ interface ListedSessionRow {
  * Answers an empty array when the Host exposes no such method, so an older build costs the pet the
  * extra rows rather than the whole list.
  */
-async function listSessionsFromHost(controller: unknown): Promise<ListedSessionRow[]> {
+async function listSessionsFromHost(
+  controller: unknown,
+  onFailure?: (message: string) => void,
+): Promise<ListedSessionRow[]> {
   const list = (controller as { list?: unknown } | undefined)?.list;
-  if (typeof list !== 'function') return [];
+  if (typeof list !== 'function') {
+    // A Host that exposes no list still costs the pet the extra rows, but silently: the history
+    // that made `sessionIds` zero is exactly what made this take a day to find.
+    onFailure?.('sessionController.list is unavailable; the pet only sees conversations this process attached');
+    return [];
+  }
   try {
-    // DSH passes a cursor and an abort signal; both are optional and a plain call is what the
-    // settings window's own Remote call reduces to.
-    const answer = await (list as (request?: unknown) => Promise<unknown>).call(controller, {});
+    // DSH 0.3 reads a cursor and an abort signal. The cursor is still optional; the signal is not
+    // for a Host that touches it, and its absence used to surface as an empty list rather than an
+    // error because the failure was swallowed on the way out.
+    const answer = await (list as (request?: unknown, signal?: AbortSignal) => Promise<unknown>)
+      .call(controller, {}, new AbortController().signal);
     const items = (answer as { items?: unknown } | null | undefined)?.items;
     return Array.isArray(items) ? (items as ListedSessionRow[]) : [];
-  } catch {
+  } catch (err) {
+    onFailure?.(`sessionController.list failed: ${(err as Error).message}`);
     return [];
   }
 }
@@ -349,6 +376,43 @@ async function listSessionsFromHost(controller: unknown): Promise<ListedSessionR
 function titleOfRow(row: ListedSessionRow): string {
   const title = row.projections?.values?.title;
   return typeof title === 'string' ? title : '';
+}
+
+/**
+ * Read rows from an enumeration that may be a plain array or a 0.3-style Remote stream.
+ *
+ * The stream keeps emitting upserts instead of closing, so iteration stops at the first frame
+ * that carries no `sessionIds`, when the answer is finite, or after a short budget — whichever
+ * comes first. A Host answering neither shape contributes nothing, which is what the registry
+ * silently did after 0.3.0 turned its `list` into a stream.
+ */
+async function collectListedWorkspaces(listed: unknown, budgetMs = 200): Promise<Array<{ sessionIds?: string[] }>> {
+  if (Array.isArray(listed)) return listed as Array<{ sessionIds?: string[] }>;
+  if (listed === null || typeof (listed as AsyncIterable<unknown>)?.[Symbol.asyncIterator] !== 'function') return [];
+  const rows: Array<{ sessionIds?: string[] }> = [];
+  const iterator = (listed as AsyncIterable<unknown>)[Symbol.asyncIterator]();
+  const deadline = Date.now() + budgetMs;
+  try {
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const next = await Promise.race([
+        iterator.next(),
+        new Promise<'deadline'>((resolve) => {
+          const timer = setTimeout(() => resolve('deadline'), remaining);
+          timer.unref?.();
+        }),
+      ]);
+      if (next === 'deadline') break;
+      if (next.done === true) break;
+      const row = next.value as { sessionIds?: unknown } | undefined;
+      if (!Array.isArray(row?.sessionIds)) break;
+      rows.push(row as { sessionIds?: string[] });
+    }
+  } finally {
+    void iterator.return?.(undefined);
+  }
+  return rows;
 }
 
 /**
@@ -380,20 +444,22 @@ async function rescanExistingSessions(
   type AnyObj = Record<string, unknown>;
   try {
     const controller = scoped.get('sessionController') as AnyObj | undefined;
-    const registry = scoped.get('workspaceRegistry') as { list?: () => Array<{ sessionIds?: string[] }> } | undefined;
+    const registry = scoped.get('workspaceRegistry') as { list?: () => unknown } | undefined;
 
     // 1. The candidate set: DSH's own list first, then the workspace registry for whatever it adds.
     //    The two disagree on purpose — the registry knows which project a conversation belongs to,
     //    the list knows which conversations exist — and a conversation is worth showing to the pet
     //    if either source names it.
     const ids = new Set<string>();
-    const rows: ListedSessionRow[] = await listSessionsFromHost(controller);
+    const rows: ListedSessionRow[] = await listSessionsFromHost(controller, (message) => {
+      log('rescan-list-failed', { message });
+    });
     for (const row of rows) {
       const id = String(row.sessionId ?? '');
       if (id) ids.add(id);
     }
     try {
-      for (const workspace of registry?.list?.() ?? []) {
+      for (const workspace of await collectListedWorkspaces(registry?.list?.())) {
         for (const id of workspace.sessionIds ?? []) if (id) ids.add(id);
       }
     } catch { /* registry shape unknown */ }
@@ -1034,7 +1100,9 @@ export default {
       // object identity always says "not mine" and the heal loop re-claims every 5s (two warn lines
       // each time; ~35k lines a day, issue #8). A marker copied along with the row tells the truth.
       const UPGRADE_OWNER = `coopanion-${Math.random().toString(36).slice(2)}`;
-      const upgradeRoute = { path: PET_PATH, handler: allowed(pet.upgrade), owner: UPGRADE_OWNER };
+      // 0.3.0's `WebUpgradeRoute` defaults `auth` to `required`, so the pet's upgrade was answered
+      // with a 401 and never reached the handler. It is Host-local, so it is declared anonymous.
+      const upgradeRoute = { path: PET_PATH, auth: 'anonymous' as const, handler: allowed(pet.upgrade), owner: UPGRADE_OWNER };
       const upgradeTable = (): Map<string, unknown> | null => {
         const table = (scoped.webServer as { upgrades?: unknown }).upgrades;
         return table instanceof Map ? table : null;
@@ -1069,8 +1137,22 @@ export default {
       }, 5000);
       healRoutes.unref?.();
 
+      // `WebRoute.auth` also defaults to `required` in 0.3.0, which turned the panel routes, the
+      // session list and the update check into 401s for anything without a browser cookie. They
+      // are Host-local endpoints, so they are registered anonymous. Their disposers are kept
+      // because an in-place reload otherwise leaves the previous instance's rows in the table and
+      // the resulting `duplicate exact route` aborts the whole apply.
+      const disposeRoutes: Array<() => void> = [];
+      const registerRoute = (route: {
+        kind: 'exact' | 'prefix';
+        path: string;
+        handler: (req: IncomingMessage, res: DshResponse) => void | Promise<void>;
+      }): void => {
+        disposeRoutes.push(scoped.webServer!.register({ auth: 'anonymous', ...route }));
+      };
+
       /** GET — 自更新页面 HTML 界面；POST — 兼容路由，走 performUpdate。 */
-      scoped.webServer!.register({
+      registerRoute({
         kind: 'exact',
         path: '/coopanion/update',
         handler: async (req, res) => {
@@ -1089,7 +1171,7 @@ export default {
         },
       });
       /** POST — 实际执行自更新；UI 和脚本都调这个。 */
-      scoped.webServer!.register({
+      registerRoute({
         kind: 'exact',
         path: '/coopanion/do-update',
         handler: async (_req, res) => { await handleDoUpdate(res); },
@@ -1110,7 +1192,7 @@ export default {
       }
 
       // A read-only view for the pet page and for hand-checking the bridge without a socket.
-      scoped.webServer!.register({
+      registerRoute({
         kind: 'exact',
         path: '/coopanion/status',
         handler: (req, res) => {
@@ -1148,7 +1230,7 @@ export default {
        * Toggle auto-forward on/off. When the pet is connected it also gets a notice so it knows
        * the gate has moved — honest epistemology: state changes announce themselves.
        */
-      scoped.webServer!.register({
+      registerRoute({
         kind: 'exact',
         path: '/coopanion/forward',
         handler: (req, res) => {
@@ -1187,7 +1269,7 @@ export default {
        * person merely switches tabs (no session/event, no agent/created for already-open ones),
        * so passive auto-follow cannot see silent navigation — the picker replaces mind-reading.
        */
-      scoped.webServer!.register({
+      registerRoute({
         kind: 'exact',
         path: '/coopanion/sessions',
         handler: (_req, res) => {
@@ -1205,7 +1287,7 @@ export default {
        * `{id, pin:false}`, which moves without pinning). Refuses sessions that are not live or
        * are subagents; the pet shows the refusal instead of guessing.
        */
-      scoped.webServer!.register({
+      registerRoute({
         kind: 'exact',
         path: '/coopanion/owner',
         handler: (req, res) => {
@@ -1251,7 +1333,7 @@ export default {
         },
       });
       // Check if a newer release is available on GitHub. Caches result for status + auto-notice.
-      scoped.webServer!.register({
+      registerRoute({
         kind: 'exact',
         path: '/coopanion/check-update',
         handler: async (_req, res) => {
@@ -1305,6 +1387,9 @@ export default {
       scoped.effect(() => () => {
         clearInterval(healRoutes);
         disposeUpgrade?.();
+        // Without these the rows outlive the instance: the next enable then fails with
+        // `duplicate exact route` and leaves every panel route answering 401.
+        for (const dispose of disposeRoutes.splice(0)) dispose();
         pet.close();
         hub = null;
         if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
