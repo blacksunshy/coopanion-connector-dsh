@@ -392,6 +392,76 @@ async function listSessionsFromHost(
   }
 }
 
+/**
+ * Ask DSH's `sessions` service which conversations exist — the enumeration the desktop sidebar and
+ * the `session/control` baseline both read.
+ *
+ * `sessionController` is the Remote API (`session/create`, `session/events`, `session/cancel`, …)
+ * and exposes no `list()`; asking it was why the pet only ever saw the one conversation this process
+ * had resumed. `ctx.sessions.list()` returns every durable Session (live or cold), with each one's
+ * working directory on `header` and its title on `sessionProjections`. A cold Session is reported
+ * `agentAvailable: false` on purpose: opening the picker must not resume every conversation on the
+ * machine, it must only name them.
+ *
+ * Shape-tolerant: an older Host exposes neither service, so this answers nothing and the other
+ * sources stand.
+ */
+function listSessionsFromServices(scoped: DshContext): ListedSessionRow[] {
+  const svc = scoped.get('sessions') as { list?: unknown } | undefined;
+  let sessions: unknown;
+  try {
+    const anyList = svc?.list as unknown;
+    if (typeof anyList === 'function') {
+      sessions = (anyList as () => unknown).call(svc);
+    } else if (anyList && typeof (anyList as { getSnapshot?: unknown }).getSnapshot === 'function') {
+      // Some builds expose the roster as a reactive signal whose snapshot is `{ byId }`.
+      const snap = (anyList as { getSnapshot: () => unknown }).getSnapshot() as { byId?: Record<string, unknown> } | unknown[] | undefined;
+      sessions = Array.isArray(snap)
+        ? snap
+        : snap && typeof snap === 'object'
+          ? Object.values((snap as { byId?: Record<string, unknown> }).byId ?? {})
+          : undefined;
+    } else if (Array.isArray(svc)) {
+      sessions = svc;
+    }
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(sessions)) return [];
+
+  const agentsSvc = scoped.get('agents') as { get?: (id: string) => unknown } | undefined;
+  const projections = scoped.get('sessionProjections') as { getProjections?: (session: unknown) => unknown } | undefined;
+
+  const rows: ListedSessionRow[] = [];
+  for (const session of sessions as Array<Record<string, unknown>>) {
+    if (!session || typeof session !== 'object') continue;
+    const header = (session.header ?? {}) as { id?: unknown; cwd?: unknown; origin?: unknown };
+    const id = String(session.id ?? header.id ?? '');
+    if (!id) continue;
+    if (header.origin === 'subagent') continue;
+    // A live Agent is the difference between "can be spoken into now" and "a name worth offering".
+    let live: unknown;
+    try { live = agentsSvc?.get?.(id); } catch { live = undefined; }
+    // The title lives on the projections a full Session carries; a roster summary may already hold
+    // it directly. Try both, in that order.
+    let title: unknown;
+    try {
+      const snapshot = projections?.getProjections?.(session) as { values?: { title?: unknown } } | undefined;
+      title = snapshot?.values?.title;
+    } catch { /* projection unavailable for this entry */ }
+    if (typeof title !== 'string' && typeof session.title === 'string') title = session.title;
+    rows.push({
+      sessionId: id,
+      cwd: typeof header.cwd === 'string' ? header.cwd : typeof session.cwd === 'string' ? session.cwd : '',
+      running: live !== undefined,
+      origin: header.origin,
+      agentAvailable: live !== undefined,
+      projections: typeof title === 'string' ? { values: { title } } : undefined,
+    });
+  }
+  return rows;
+}
+
 /** The title DSH holds for a listed conversation, or '' when it has none yet. */
 function titleOfRow(row: ListedSessionRow): string {
   const title = row.projections?.values?.title;
@@ -471,9 +541,23 @@ async function rescanExistingSessions(
     //    the list knows which conversations exist — and a conversation is worth showing to the pet
     //    if either source names it.
     const ids = new Set<string>();
-    const rows: ListedSessionRow[] = await listSessionsFromHost(controller, (message) => {
+    // The Remote `sessionController.list` (when a Host has one) and the durable `sessions` service
+    // disagree on what they know, so both are read and merged by id. Service rows carry the title;
+    // controller rows may carry liveliness the service does not, and win on a conflict.
+    const controllerRows = await listSessionsFromHost(controller, (message) => {
       log('rescan-list-failed', { message });
     });
+    const serviceRows = listSessionsFromServices(scoped);
+    const rowById = new Map<string, ListedSessionRow>();
+    const putRow = (row: ListedSessionRow): void => {
+      const id = String(row.sessionId ?? '');
+      if (!id) return;
+      const prev = rowById.get(id);
+      rowById.set(id, prev ? { ...prev, ...row, projections: row.projections ?? prev.projections } : row);
+    };
+    for (const row of serviceRows) putRow(row);
+    for (const row of controllerRows) putRow(row);
+    const rows: ListedSessionRow[] = [...rowById.values()];
     for (const row of rows) {
       const id = String(row.sessionId ?? '');
       if (id) ids.add(id);
@@ -586,7 +670,7 @@ async function rescanExistingSessions(
       }));
     const listed = agents.noteListed(cold);
 
-    log('rescan-existing', { sessionIds: ids.size, registered: registered.size, fromAsync, listed });
+    log('rescan-existing', { sessionIds: ids.size, registered: registered.size, fromAsync, listed, serviceRows: serviceRows.length, controllerRows: controllerRows.length });
   } catch (err) {
     log('rescan-existing-failed', { error: (err as Error).message });
   }
@@ -751,14 +835,16 @@ export default {
       // pet connects with no owner yet (issue #13). A rescan that finds an owner notifies the pet,
       // which is exactly the `ready` frame it is waiting for.
       let rescanning: Promise<void> | null = null;
-      const rescan = (): Promise<void> => {
+      const rescan = (opts?: { silent?: boolean }): Promise<void> => {
         if (rescanning) return rescanning;
         rescanning = rescanExistingSessions(scoped, agents, logLine)
           .then(() => {
             const facts = agents.facts();
             // Bind the pet first when it is still waiting, then hand it the menu: a `ready` carries
-            // the list too, so a pet that just connected ends up with both in one frame.
-            if (facts && hub?.connected) hub.notifyBound(facts);
+            // the list too, so a pet that just connected ends up with both in one frame. A *silent*
+            // rescan (one fired just to refresh an already-bound pet's menu) must not re-send
+            // `ready` — that would duplicate the handshake the pet already completed.
+            if (facts && hub?.connected && !opts?.silent) hub.notifyBound(facts);
             // A rescan that only *reads* DSH's list can change the menu without changing the owner
             // (the sixteen conversations that were never resumed). Without this push the pet would
             // keep the short list it was greeted with until it asked again — which is precisely the
@@ -853,6 +939,10 @@ export default {
           }
           knownCwd = facts.cwd || knownCwd;
           debug('welcome-ok', facts);
+          // Rescan even when an owner already exists: the registry that greeted the pet may have
+          // been filled before `sessions`/`workspaceRegistry` were injected, leaving it with only the
+          // live conversation. Silent, so it refreshes the menu without a second `ready`.
+          void rescan({ silent: true });
           // The first frame a pet ever sees also names every open conversation, so it starts out
           // knowing where it is speaking and what else it could speak into.
           return { ...facts, sessions: agents.listSessions(), pinned: agents.isPinned };
@@ -1352,7 +1442,11 @@ export default {
       addRoute({
         kind: 'exact',
         path: '/coopanion/sessions',
-        handler: (_req, res) => {
+        handler: async (_req, res) => {
+          // Answer from a fresh scan, not the cache filled at apply time. The registry that greets a
+          // newly loaded plugin can be nearly empty (services inject after apply), so serving it
+          // as-is is how the panel ended up showing one conversation out of many.
+          try { await rescan(); } catch { /* serve the cache if the scan fails */ }
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
           res.end(JSON.stringify({
             ok: true,

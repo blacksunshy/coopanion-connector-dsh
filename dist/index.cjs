@@ -4599,7 +4599,7 @@ function pkgDir() {
   return process.cwd();
 }
 function currentVersion() {
-  if ("0.2.30") return "0.2.30";
+  if ("0.2.31") return "0.2.31";
   try {
     const pkg = JSON.parse((0, import_node_fs2.readFileSync)((0, import_node_path3.join)(pkgDir(), "package.json"), "utf8"));
     return pkg.version ?? "0.0.0-dev";
@@ -4870,6 +4870,56 @@ async function listSessionsFromHost(controller, onFailure) {
     return [];
   }
 }
+function listSessionsFromServices(scoped) {
+  const svc = scoped.get("sessions");
+  let sessions;
+  try {
+    const anyList = svc?.list;
+    if (typeof anyList === "function") {
+      sessions = anyList.call(svc);
+    } else if (anyList && typeof anyList.getSnapshot === "function") {
+      const snap = anyList.getSnapshot();
+      sessions = Array.isArray(snap) ? snap : snap && typeof snap === "object" ? Object.values(snap.byId ?? {}) : void 0;
+    } else if (Array.isArray(svc)) {
+      sessions = svc;
+    }
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(sessions)) return [];
+  const agentsSvc = scoped.get("agents");
+  const projections = scoped.get("sessionProjections");
+  const rows = [];
+  for (const session of sessions) {
+    if (!session || typeof session !== "object") continue;
+    const header = session.header ?? {};
+    const id = String(session.id ?? header.id ?? "");
+    if (!id) continue;
+    if (header.origin === "subagent") continue;
+    let live;
+    try {
+      live = agentsSvc?.get?.(id);
+    } catch {
+      live = void 0;
+    }
+    let title;
+    try {
+      const snapshot = projections?.getProjections?.(session);
+      title = snapshot?.values?.title;
+    } catch {
+    }
+    if (typeof title !== "string" && typeof session.title === "string") title = session.title;
+    rows.push({
+      sessionId: id,
+      cwd: typeof header.cwd === "string" ? header.cwd : typeof session.cwd === "string" ? session.cwd : "",
+      running: live !== void 0,
+      origin: header.origin,
+      agentAvailable: live !== void 0,
+      projections: typeof title === "string" ? { values: { title } } : void 0
+    });
+  }
+  return rows;
+}
 function titleOfRow(row) {
   const title = row.projections?.values?.title;
   return typeof title === "string" ? title : "";
@@ -4907,9 +4957,20 @@ async function rescanExistingSessions(scoped, agents, log) {
     const controller = scoped.get("sessionController");
     const registry = scoped.get("workspaceRegistry");
     const ids = /* @__PURE__ */ new Set();
-    const rows = await listSessionsFromHost(controller, (message) => {
+    const controllerRows = await listSessionsFromHost(controller, (message) => {
       log("rescan-list-failed", { message });
     });
+    const serviceRows = listSessionsFromServices(scoped);
+    const rowById = /* @__PURE__ */ new Map();
+    const putRow = (row) => {
+      const id = String(row.sessionId ?? "");
+      if (!id) return;
+      const prev = rowById.get(id);
+      rowById.set(id, prev ? { ...prev, ...row, projections: row.projections ?? prev.projections } : row);
+    };
+    for (const row of serviceRows) putRow(row);
+    for (const row of controllerRows) putRow(row);
+    const rows = [...rowById.values()];
     for (const row of rows) {
       const id = String(row.sessionId ?? "");
       if (id) ids.add(id);
@@ -5007,7 +5068,7 @@ async function rescanExistingSessions(scoped, agents, log) {
       running: row.running === true
     }));
     const listed = agents.noteListed(cold);
-    log("rescan-existing", { sessionIds: ids.size, registered: registered.size, fromAsync, listed });
+    log("rescan-existing", { sessionIds: ids.size, registered: registered.size, fromAsync, listed, serviceRows: serviceRows.length, controllerRows: controllerRows.length });
   } catch (err) {
     log("rescan-existing-failed", { error: err.message });
   }
@@ -5100,11 +5161,11 @@ var plugin_default = {
         let teardown;
         try {
           let rescanning = null;
-          const rescan = () => {
+          const rescan = (opts) => {
             if (rescanning) return rescanning;
             rescanning = rescanExistingSessions(scoped, agents, logLine).then(() => {
               const facts = agents.facts();
-              if (facts && hub?.connected) hub.notifyBound(facts);
+              if (facts && hub?.connected && !opts?.silent) hub.notifyBound(facts);
               pushSessions();
             }).finally(() => {
               rescanning = null;
@@ -5164,6 +5225,7 @@ var plugin_default = {
               }
               knownCwd = facts.cwd || knownCwd;
               debug("welcome-ok", facts);
+              void rescan({ silent: true });
               return { ...facts, sessions: agents.listSessions(), pinned: agents.isPinned };
             },
             say: async (text, from, target) => {
@@ -5539,7 +5601,11 @@ var plugin_default = {
           addRoute({
             kind: "exact",
             path: "/coopanion/sessions",
-            handler: (_req, res) => {
+            handler: async (_req, res) => {
+              try {
+                await rescan();
+              } catch {
+              }
               res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
               res.end(JSON.stringify({
                 ok: true,

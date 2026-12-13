@@ -977,3 +977,34 @@ describe('route admission on a Host that defaults to required', () => {
     expect(routes.filter((route) => route.auth !== 'anonymous')).toEqual([]);
   });
 });
+
+describe('session enumeration from the Host sessions service', () => {
+  it('offers cold conversations with their titles, and drops subagents', async () => {
+    const roster = [
+      { id: 'session-live', header: { id: 'session-live', cwd: 'E:\\proj' } },
+      { id: 'session-cold', header: { id: 'session-cold', cwd: 'E:\\proj' } },
+      { id: 'session-sub', header: { id: 'session-sub', cwd: 'E:\\proj', origin: 'subagent' } },
+    ];
+    const { emit, connect } = await loaded({
+      // `sessionController` is absent on purpose: on 0.2.3 the roster lives on `sessions`, not there.
+      sessions: { list: () => roster },
+      sessionProjections: {
+        getProjections: (session: { id?: string }) => ({ values: { title: session.id === 'session-cold' ? 'Cold title' : 'Live title' } }),
+      },
+      agents: { get: (id: string) => (id === 'session-live' ? { id } : undefined) },
+    });
+    emit('agent/created', { agent: agentOf('session-live') });
+    const { socket, frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo' });
+    await until(() => frames.some(
+      (frame) => frame.t === 'session-list'
+        && Array.isArray(frame.sessions)
+        && (frame.sessions as Array<{ id?: string }>).some((entry) => entry.id === 'session-cold'),
+    ));
+    socket.close();
+    const pushed = frames.filter((frame) => frame.t === 'session-list').at(-1)!.sessions as Array<Record<string, unknown>>;
+    expect(pushed.find((entry) => entry.id === 'session-cold')).toMatchObject({ title: 'Cold title' });
+    expect(pushed.some((entry) => entry.id === 'session-live')).toBe(true);
+    expect(pushed.some((entry) => entry.id === 'session-sub')).toBe(false);
+  });
+});

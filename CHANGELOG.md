@@ -1,6 +1,14 @@
 # 更新说明
 
-## 0.2.30 — 未发布
+## 0.2.31 — 未发布
+
+- **会话列表改为读真正的"全量会话"服务（切不到其它会话的根因）**：`sessionController` 是 Remote API（`session/create`、`session/events`、`session/cancel`…），**并没有 `list()`**；桌面侧栏和 `session/control` baseline 用的都是 `ctx.sessions.list()`。以前请求它拿不到列表，桌宠只能看到"本进程已 resume 的那一个会话"，所以切不到别的对话。现在新增 `listSessionsFromServices()` 以 `ctx.sessions.list()` 为主源，并用 `sessionProjections.getProjections()` 取标题；兼容"数组"与"信号 `getSnapshot().byId`"两种形态
+- **冷会话也进菜单、但不被强行 resume**：来自 `sessions.list()` 的冷会话标注 `agentAvailable:false`，只用于展示与切换意图，打开菜单不会把机器上每个历史会话都 resume 一遍；子会话（`origin:'subagent'`）照旧剔除
+- **`GET /coopanion/sessions` 每次请求都先重扫**：以前只回缓存，插件刚加载时服务未注入、缓存为空，就一直只剩一条；现在按需 `rescan({silent:true})` 后再返回，桌宠面板/接口拿到的是最新全量
+- **桌宠连接时静默补扫一次**：`welcome` 里对已有 owner 的连接也触发一次 `silent` 重扫（不再多发 `ready`），把先前未注入期漏掉的会话补齐
+- 测试：`tsc --noEmit` 通过；`vitest` **131 passed**（新增「从 `sessions` 服务列出冷会话标题、剔除子会话」回归测试）；`dist/index.cjs` 已重建，`verify:dist` 通过
+
+## 0.2.30 — 已发布
 
 - **HTTP 可直接"原地取消固定"**：`POST /coopanion/owner {"id":"<当前会话>","pin":false}` 以前返回 409（`forceOwner` 把"移到同一个会话"当无效操作拒绝），导致只有先切到别的会话才能取消固定。现在对当前 owner 发 `pin:false` 会直接 `clearPin()` 并返回 200，桌宠面板与外部 HTTP 调用都能一步取消固定
 - **启动日志不再出现误导性的 `rescan-list-failed`**：`sessionController` 是在插件 `apply` 之后才注入的，启动那一次重扫必然拿不到它；以前把它当成"列表不可用"报警，实际上随后桌宠连接时会重扫并成功。现在区分情况：服务尚未注入（正常时序）静默跳过，只有"服务在但没有 `list()`"才记一行
