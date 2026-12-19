@@ -4599,7 +4599,7 @@ function pkgDir() {
   return process.cwd();
 }
 function currentVersion() {
-  if ("0.2.31") return "0.2.31";
+  if ("0.2.32") return "0.2.32";
   try {
     const pkg = JSON.parse((0, import_node_fs2.readFileSync)((0, import_node_path3.join)(pkgDir(), "package.json"), "utf8"));
     return pkg.version ?? "0.0.0-dev";
@@ -5295,13 +5295,15 @@ var plugin_default = {
                   pinned: agents.isPinned
                 };
               }
-              if (typeof agent.followup !== "function") {
+              const running = agent.status === "running";
+              const deliver = running && typeof agent.steer === "function" ? agent.steer : agent.followup;
+              if (typeof deliver !== "function") {
                 return { reason: "this DSH build cannot accept a message here", code: "cannot-deliver", session: ownerSession, sessions };
               }
               const delivered = agents.ownerSession;
               try {
                 await resolveFactory();
-                agent.followup(buildUserMessage(`${from}\uFF08\u901A\u8FC7\u684C\u5BA0\uFF09\u8BF4\uFF1A${body}`, userTemplate));
+                deliver.call(agent, buildUserMessage(`${from}\uFF08\u901A\u8FC7\u684C\u5BA0\uFF09\u8BF4\uFF1A${body}`, userTemplate));
                 return null;
               } catch (err) {
                 debug("say-failed", { session: delivered, error: err.message });
@@ -5815,6 +5817,16 @@ var plugin_default = {
           }
         }
       }
+      if (event?.type === "approval/asked") {
+        if (petTakesAnswers()) return;
+        notify({
+          t: "approval",
+          session: id,
+          name: typeof data.toolName === "string" ? data.toolName : "tool",
+          reason: typeof data.reason === "string" ? data.reason : ""
+        });
+        return;
+      }
       if (agents.ownerSession !== id) return;
       if (event?.type === "user/message") {
         userTemplate = data.message ?? data;
@@ -5850,12 +5862,6 @@ var plugin_default = {
         return;
       }
       if (event?.type === "approval/asked") {
-        if (petTakesAnswers()) return;
-        notify({
-          t: "approval",
-          name: typeof data.toolName === "string" ? data.toolName : "tool",
-          reason: typeof data.reason === "string" ? data.reason : ""
-        });
         return;
       }
       const notice = noticeOf(id, event);

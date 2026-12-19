@@ -99,6 +99,11 @@ export interface LiveAgent {
   status?: unknown;
   /** Submits context and wakes the agent; resolves once the message is queued. */
   followup?(message: unknown): void;
+  /**
+   * Interrupts the *current* turn: DSH routes this to `next-step`, which the running loop reads on
+   * its next step instead of after the turn ends. Absent on Hosts that only queue.
+   */
+  steer?(message: unknown): void;
   /** Submits context without waking the agent. */
   inject?(message: unknown): void;
   /** DSH's own text-only user message factory, resolved once per process. */

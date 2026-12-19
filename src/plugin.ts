@@ -1028,13 +1028,19 @@ export default {
               pinned: agents.isPinned,
             };
           }
-          if (typeof agent.followup !== 'function') {
+          // A running turn reads `next-step` (steer) on its very next step, while `followup` waits
+          // in the next-turn queue until the turn ends — so an urgent "stop editing files" would
+          // only arrive after the damage was done. Steer into the open turn when there is one;
+          // an idle agent still gets a plain followup (issue #25).
+          const running = (agent as { status?: unknown }).status === 'running';
+          const deliver = running && typeof agent.steer === 'function' ? agent.steer : agent.followup;
+          if (typeof deliver !== 'function') {
             return { reason: 'this DSH build cannot accept a message here', code: 'cannot-deliver' as const, session: ownerSession, sessions };
           }
           const delivered = agents.ownerSession;
           try {
             await resolveFactory();
-            agent.followup(buildUserMessage(`${from}（通过桌宠）说：${body}`, userTemplate));
+            deliver.call(agent, buildUserMessage(`${from}（通过桌宠）说：${body}`, userTemplate));
             return null;
           } catch (err) {
             debug('say-failed', { session: delivered, error: (err as Error).message });
@@ -1714,6 +1720,22 @@ export default {
           }
         }
       }
+      // An approval is "a human must answer this", not owner-scoped output. With two sessions
+      // waiting at once, filtering by owner silently dropped the other session's prompt until a
+      // person answered it — and `approval/asked` never moves the owner, so it could not recover
+      // on its own (issue #23). Forward every session's approval, and name the session on the
+      // frame so the pet can tell them apart.
+      if (event?.type === 'approval/asked') {
+        // The `approval/request` waterfall already offered this prompt to an answering pet.
+        if (petTakesAnswers()) return;
+        notify({
+          t: 'approval',
+          session: id,
+          name: typeof data.toolName === 'string' ? data.toolName : 'tool',
+          reason: typeof data.reason === 'string' ? data.reason : '',
+        });
+        return;
+      }
       if (agents.ownerSession !== id) return;
       if (event?.type === 'user/message') {
         userTemplate = data.message ?? data;
@@ -1755,13 +1777,7 @@ export default {
         return;
       }
       if (event?.type === 'approval/asked') {
-        // The `approval/request` waterfall already offered this prompt to an answering pet.
-        if (petTakesAnswers()) return;
-        notify({
-          t: 'approval',
-          name: typeof data.toolName === 'string' ? data.toolName : 'tool',
-          reason: typeof data.reason === 'string' ? data.reason : '',
-        });
+        // Handled above, before the owner filter, so a non-owner session's prompt is not dropped.
         return;
       }
       const notice = noticeOf(id, event);

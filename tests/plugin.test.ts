@@ -1008,3 +1008,42 @@ describe('session enumeration from the Host sessions service', () => {
     expect(pushed.some((entry) => entry.id === 'session-sub')).toBe(false);
   });
 });
+
+describe('urgent delivery and approval fan-out (issues #25, #23)', () => {
+  it('steers into a running turn instead of queueing behind it', async () => {
+    const steered: unknown[] = [];
+    const queued: unknown[] = [];
+    const runningAgent = {
+      session: { id: 'session-run', cwd: '/w/session-run' },
+      status: 'running',
+      followup: (message: unknown) => queued.push(message),
+      steer: (message: unknown) => steered.push(message),
+    };
+    const { emit, connect } = await loaded();
+    emit('agent/created', { agent: runningAgent });
+    const { socket, frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo' });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+    send({ t: 'say', id: 's1', text: '停手，别再改文件了', from: '大肥鱼' });
+    await until(() => steered.length > 0);
+    socket.close();
+    expect(steered).toHaveLength(1);
+    expect(queued).toHaveLength(0);
+  });
+
+  it('forwards an approval from a session that is not the owner, with the session named', async () => {
+    const { emit, connect } = await loaded();
+    emit('agent/created', { agent: agentOf('session-a') });
+    emit('agent/created', { agent: agentOf('session-b') });
+    const { socket, frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo' });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+    // The newest conversation owns the pet, so this approval belongs to a non-owner session.
+    emit('session/event', { id: 'session-a' }, { type: 'approval/asked', data: { toolName: 'pwsh', reason: 'writes a file' } });
+    await until(() => frames.some((frame) => frame.t === 'approval'));
+    socket.close();
+    expect(frames.find((frame) => frame.t === 'approval')).toMatchObject({
+      session: 'session-a', name: 'pwsh', reason: 'writes a file',
+    });
+  });
+});

@@ -1,6 +1,12 @@
 # 更新说明
 
-## 0.2.31 — 未发布
+## 0.2.32 — 未发布
+
+- **运行中的会话可以"插话"了（issue #25）**：`say` 到达时若 `agent.status === 'running'` 且 Host 提供 `agent.steer`，改走 `next-step`（steer），当前轮的下一步就能读到；空闲时仍是原来的 `followup`（next-turn 队列）。以前"停手，别再改文件了"这类紧急指令要排一整轮才送达，等当前轮结束又一条一轮地连跑
+- **审批通知不再按 owner 过滤（issue #23）**：`approval/asked` 是需要人处理的帧，以前被 `agents.ownerSession !== id` 直接丢弃——两个会话同时等审批时只有 owner 那条能到桌宠，另一条要等人工答复后才"恢复"。现在所有会话的审批都会转发，且帧上新增 `session` 字段（协议增量，旧端忽略），桌宠能分清是哪条会话在等批准
+- 测试：`tsc --noEmit` 通过；`vitest` **133 passed**（新增「运行中 steer 而非排队」「非 owner 会话的审批带 session 转发」两条回归测试）；`dist/index.cjs` 已重建，`verify:dist` 通过
+
+## 0.2.31 — 已发布
 
 - **会话列表改为读真正的"全量会话"服务（切不到其它会话的根因）**：`sessionController` 是 Remote API（`session/create`、`session/events`、`session/cancel`…），**并没有 `list()`**；桌面侧栏和 `session/control` baseline 用的都是 `ctx.sessions.list()`。以前请求它拿不到列表，桌宠只能看到"本进程已 resume 的那一个会话"，所以切不到别的对话。现在新增 `listSessionsFromServices()` 以 `ctx.sessions.list()` 为主源，并用 `sessionProjections.getProjections()` 取标题；兼容"数组"与"信号 `getSnapshot().byId`"两种形态
 - **冷会话也进菜单、但不被强行 resume**：来自 `sessions.list()` 的冷会话标注 `agentAvailable:false`，只用于展示与切换意图，打开菜单不会把机器上每个历史会话都 resume 一遍；子会话（`origin:'subagent'`）照旧剔除

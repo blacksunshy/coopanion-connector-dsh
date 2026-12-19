@@ -157,7 +157,7 @@ export type HostFrame =
   /** A tool the assistant began calling; `detail` names its parameters, never their values. */
   | { t: 'tool'; name: string; detail: string }
   /** DSH is waiting for the person to approve a tool call. */
-  | { t: 'approval'; name: string; reason: string }
+  | { t: 'approval'; name: string; reason: string; session?: string }
   /** DSH is waiting for the person to answer a question. `callId` keys the matching `question-end`. */
   | { t: 'question'; text: string; callId?: string }
   /** The question above was answered, skipped or timed out; stop reminding. */
