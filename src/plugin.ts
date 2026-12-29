@@ -462,6 +462,32 @@ function listSessionsFromServices(scoped: DshContext): ListedSessionRow[] {
   return rows;
 }
 
+/**
+ * Read the same directory for the workspace list and for conversation creation.
+ * DSH 0.4 moved it to the default environment. Read entity getters explicitly:
+ * spreading the entity would lose the registry's filtered sessionIds.
+ */
+function registeredWorkspaces(ctx: DshContext): WorkspaceLike[] {
+  type EnvironmentWorkspace = Omit<WorkspaceLike, 'path'> & { defaultEnvironmentId: string };
+  const registry = ctx.get('workspaceRegistry') as {
+    list?(): readonly (WorkspaceLike | EnvironmentWorkspace)[];
+    environments?: { mainDirectory(id: string): string };
+  } | undefined;
+  const workspaces = registry?.list?.() ?? [];
+  return workspaces.map((workspace) => {
+    let directory: string | undefined;
+    try {
+      directory = 'defaultEnvironmentId' in workspace
+        ? registry?.environments?.mainDirectory(workspace.defaultEnvironmentId)
+        : workspace.path;
+    } catch {
+      // mainDirectory throws for an unknown environment. Keep the workspace addressable by id.
+    }
+    const path = typeof directory === 'string' && directory.trim() ? directory : '';
+    return { id: workspace.id, path, sessionIds: workspace.sessionIds };
+  });
+}
+
 /** The title DSH holds for a listed conversation, or '' when it has none yet. */
 function titleOfRow(row: ListedSessionRow): string {
   const title = row.projections?.values?.title;
@@ -797,8 +823,7 @@ export default {
      * zero open and the pet knows it has to create one.
      */
     const workspaceRows = (): Array<{ id: string; path: string; sessions: number; owner: boolean }> => {
-      const registry = root.get('workspaceRegistry') as { list?(): WorkspaceLike[] } | undefined;
-      const workspaces = registry?.list?.() ?? [];
+      const workspaces = registeredWorkspaces(root);
       const live = agents.listSessions();
       const ownerSession = agents.ownerSession;
       const key = (path: string): string => {
@@ -1067,8 +1092,7 @@ export default {
           // takes, so a session made here is a first-class one: published in DSH's sidebar and
           // announced as `agent/created`, which is what moves the owner onto it.
           const controller = scoped.get('sessionController') as SessionCommandsLike | undefined;
-          const registry = scoped.get('workspaceRegistry') as { list?(): WorkspaceLike[] } | undefined;
-          const workspaces = registry?.list?.() ?? [];
+          const workspaces = registeredWorkspaces(scoped);
           const facts = agents.facts();
           if (facts?.cwd) knownCwd = facts.cwd;
           debug('create-session', {

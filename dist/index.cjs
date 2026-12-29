@@ -4514,7 +4514,7 @@ function resolveWorkspace(workspaces, requested) {
   const byId = workspaces.find((workspace) => workspace.id === key);
   if (byId) return byId;
   const wanted = pathKey(key);
-  return workspaces.find((workspace) => pathKey(workspace.path) === wanted) ?? null;
+  return workspaces.find((workspace) => workspace.path !== "" && pathKey(workspace.path) === wanted) ?? null;
 }
 var CREATE_DEADLINE_MS = 8e3;
 async function createConversation(controller, workspaces, ownerSession, knownCwd, requested = null) {
@@ -4526,7 +4526,7 @@ async function createConversation(controller, workspaces, ownerSession, knownCwd
   if (requested !== null && requested.trim()) {
     const hit = resolveWorkspace(workspaces, requested);
     if (hit === null) {
-      const known = workspaces.map((workspace) => workspace.path).join(", ");
+      const known = workspaces.map((workspace) => workspace.path || workspace.id).join(", ");
       return {
         reason: `DSH has no workspace matching "${requested}"${known ? `; it has: ${known}` : ""}`
       };
@@ -4920,6 +4920,19 @@ function listSessionsFromServices(scoped) {
   }
   return rows;
 }
+function registeredWorkspaces(ctx) {
+  const registry = ctx.get("workspaceRegistry");
+  const workspaces = registry?.list?.() ?? [];
+  return workspaces.map((workspace) => {
+    let directory;
+    try {
+      directory = "defaultEnvironmentId" in workspace ? registry?.environments?.mainDirectory(workspace.defaultEnvironmentId) : workspace.path;
+    } catch {
+    }
+    const path = typeof directory === "string" && directory.trim() ? directory : "";
+    return { id: workspace.id, path, sessionIds: workspace.sessionIds };
+  });
+}
 function titleOfRow(row) {
   const title = row.projections?.values?.title;
   return typeof title === "string" ? title : "";
@@ -5137,8 +5150,7 @@ var plugin_default = {
     };
     const petTakesAnswers = () => hub !== null && hub.boundState && hub.capabilities.has("answers");
     const workspaceRows = () => {
-      const registry = root.get("workspaceRegistry");
-      const workspaces = registry?.list?.() ?? [];
+      const workspaces = registeredWorkspaces(root);
       const live = agents.listSessions();
       const ownerSession = agents.ownerSession;
       const key = (path) => {
@@ -5324,8 +5336,7 @@ var plugin_default = {
             },
             createSession: async (workspace) => {
               const controller = scoped.get("sessionController");
-              const registry = scoped.get("workspaceRegistry");
-              const workspaces = registry?.list?.() ?? [];
+              const workspaces = registeredWorkspaces(scoped);
               const facts = agents.facts();
               if (facts?.cwd) knownCwd = facts.cwd;
               debug("create-session", {
