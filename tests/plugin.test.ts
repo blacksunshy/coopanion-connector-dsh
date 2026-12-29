@@ -477,6 +477,62 @@ describe('a conversation the pet asks DSH to start', () => {
     });
   });
 
+  it('lists and targets DSH 0.4 workspaces through their default environments', async () => {
+    class Workspace {
+      constructor(readonly id: string) {}
+      get defaultEnvironmentId() { return `env-${this.id}`; }
+      get sessionIds() { return this.id === 'a' ? ['session-1'] : []; }
+    }
+    const workspaceRegistry = {
+      projects: [new Workspace('a'), new Workspace('b'), new Workspace('c')],
+      list() { return this.projects; },
+      environments: {
+        directories: new Map([['env-b', '/w/b'], ['env-c', '/']]),
+        mainDirectory(id: string) {
+          const directory = this.directories.get(id);
+          if (!directory) throw new Error('unknown environment');
+          return directory;
+        },
+      },
+    };
+    const requests: Array<{ workspaceId: string }> = [];
+    const { emit, connect } = await loaded({
+      workspaceRegistry,
+      sessionController: {
+        commands: {
+          async create(request: { workspaceId: string }) {
+            requests.push(request);
+            return { sessionId: 'new-' + requests.length };
+          },
+        },
+      },
+    });
+    // Match one session by directory and the owner by its membership even without a directory.
+    for (const [id, cwd] of [['session-2', '/w/b'], ['session-1', '/w/a']]) {
+      const agent = agentOf(id);
+      emit('agent/created', { agent: { ...agent, session: { ...agent.session, header: { cwd } } } });
+    }
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo' });
+    await until(() => frames.length > 0);
+    send({ t: 'list-workspaces' });
+    await until(() => frames.some((frame) => frame.t === 'workspace-list'));
+    expect(frames.find((frame) => frame.t === 'workspace-list')?.workspaces).toEqual([
+      { id: 'a', path: '', sessions: 1, owner: true },
+      { id: 'b', path: '/w/b', sessions: 1, owner: false },
+      { id: 'c', path: '/', sessions: 0, owner: false },
+    ]);
+    for (const [id, workspace, path] of [['n1', 'b', '/w/b'], ['n2', '/w/b/', '/w/b'], ['n3', '/', '/']]) {
+      send({ t: 'new', id, workspace });
+      await until(() => frames.some((frame) => frame.id === id));
+      expect(frames.find((frame) => frame.id === id)).toMatchObject({ t: 'created', workspace: path });
+    }
+    send({ t: 'new', id: 'n4', workspace: '/w/missing' });
+    await until(() => frames.some((frame) => frame.id === 'n4'));
+    expect(frames.find((frame) => frame.id === 'n4')).toMatchObject({ t: 'refused' });
+    expect(requests).toEqual([{ workspaceId: 'b' }, { workspaceId: 'b' }, { workspaceId: 'c' }]);
+  });
+
   it('still names the session when the Workspace attach failed after creation', async () => {
     const { emit, connect } = await loaded({
       sessionController: {

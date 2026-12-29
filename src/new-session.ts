@@ -20,7 +20,7 @@ export interface SessionCommandsLike {
 export interface WorkspaceLike {
   id: string;
   path: string;
-  sessionIds: string[];
+  sessionIds: readonly string[];
 }
 
 /**
@@ -67,7 +67,8 @@ export function resolveWorkspace(workspaces: readonly WorkspaceLike[], requested
   const byId = workspaces.find((workspace) => workspace.id === key);
   if (byId) return byId;
   const wanted = pathKey(key);
-  return workspaces.find((workspace) => pathKey(workspace.path) === wanted) ?? null;
+  // An unavailable directory must not match the root path after stripping separators.
+  return workspaces.find((workspace) => workspace.path !== '' && pathKey(workspace.path) === wanted) ?? null;
 }
 
 /**
@@ -111,7 +112,7 @@ export async function createConversation(
   if (requested !== null && requested.trim()) {
     const hit = resolveWorkspace(workspaces, requested);
     if (hit === null) {
-      const known = workspaces.map((workspace) => workspace.path).join(', ');
+      const known = workspaces.map((workspace) => workspace.path || workspace.id).join(', ');
       return {
         reason: `DSH has no workspace matching "${requested}"${known ? `; it has: ${known}` : ''}`,
       };
