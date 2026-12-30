@@ -1,5 +1,13 @@
 # 更新说明
 
+## 0.2.33 — 未发布
+
+- **审批/提问不再阻塞 DSH 窗口（issue #28）**：以前桌宠声明 `answers` 后，桥接在 `approval/request` / `user-questions/request` waterfall 最前面 `prepend` 并 `await` 桌宠回答，拿到 `undefined` 才 `next()`——DSH 内置审批卡片因此被挡在默认 120 秒 TTL 后面。现在默认并行：先把请求交给下游（DSH 卡片立即出现），同时发给桌宠，任一方先给出有效回答即生效并撤回另一方（桌宠先答 → 通过派生 `request.signal` 撤销 DSH 卡片；桌面先答 → 桌宠收到 `request-end(cancelled)`）；桌宠 TTL 到期只关闭桌宠侧请求，不影响已显示的卡片
+- **并行模式开关与回退**：`COOPANION_ASK_MODE=parallel`（默认）/ `serial`（旧串行行为）；若当前 DSH 不允许替换 `request.signal`，该请求自动回退串行并记一次 warn；`/coopanion/status` 与 `apply-started` 日志增加 `askMode`。`COOPANION_ASK_TTL_MS` 默认仍为 120000ms（15s–30min），并行模式下不再决定卡片出现时机
+- **相邻修复（issue #23 补充）**：`answerForMe=true` 时 `approval/asked` 不再无条件提前返回；仅 owner 会话由 waterfall 接管，非 owner 会话恢复带 `session` 的 `approval` 通知
+- **文档**：README 更正 TTL 描述（默认 2 分钟、`COOPANION_ASK_TTL_MS`）并补充并行模式开关；顺带修正 `ws` 打包方式与 `dist/` 入库状态的过时说明
+- 测试：`tsc --noEmit` 通过；`vitest` **157 passed**（新增 `tests/prompt-race.test.ts` 14 项与插件回归 10 项）；`dist/index.cjs` 已重建，`verify:dist` 通过
+
 ## 0.2.32 — 未发布
 
 - **运行中的会话可以"插话"了（issue #25）**：`say` 到达时若 `agent.status === 'running'` 且 Host 提供 `agent.steer`，改走 `next-step`（steer），当前轮的下一步就能读到；空闲时仍是原来的 `followup`（next-turn 队列）。以前"停手，别再改文件了"这类紧急指令要排一整轮才送达，等当前轮结束又一条一轮地连跑
