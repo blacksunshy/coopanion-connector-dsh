@@ -140,7 +140,11 @@ export function racePetWithDesktop<T>(
       if (settled.kind === 'value' && adapter.isAnswer(settled.value)) {
         if (done) return;
         done = true;
-        pet.close('cancelled');
+        try {
+          pet.close('cancelled');
+        } catch {
+          // The desktop answer still stands even if withdrawing the pet prompt fails.
+        }
         try {
           resolve(adapter.fromDesktop(settled));
         } catch (error) {
@@ -153,20 +157,32 @@ export function racePetWithDesktop<T>(
       if (petClosed) finishDesktop();
     });
 
-    pet.result.then((value) => {
-      if (value !== undefined) {
-        if (done) return;
-        done = true;
-        try {
-          onPetWins();
-          resolve(adapter.fromPet(value));
-        } catch (error) {
-          reject(error);
-        }
-        return;
-      }
+    const petClosedWithoutAnswer = (): void => {
       petClosed = true;
       if (desktopSettled !== null) finishDesktop();
-    });
+    };
+
+    pet.result.then(
+      (value) => {
+        if (value !== undefined) {
+          if (done) return;
+          done = true;
+          try {
+            onPetWins();
+            resolve(adapter.fromPet(value));
+          } catch (error) {
+            reject(error);
+          }
+          return;
+        }
+        petClosedWithoutAnswer();
+      },
+      () => {
+        // openAsk resolves `undefined` on every give-up path, so this should not happen. Treat a
+        // rejected pet prompt like the pet closing without an answer: never leave it unhandled,
+        // never leave the race pending when the desktop has already settled.
+        petClosedWithoutAnswer();
+      },
+    );
   });
 }

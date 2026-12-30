@@ -6,7 +6,7 @@
 - **并行模式开关与回退**：`COOPANION_ASK_MODE=parallel`（默认）/ `serial`（旧串行行为）；若当前 DSH 不允许替换 `request.signal`，该请求自动回退串行并记一次 warn；`/coopanion/status` 与 `apply-started` 日志增加 `askMode`。`COOPANION_ASK_TTL_MS` 默认仍为 120000ms（15s–30min），并行模式下不再决定卡片出现时机
 - **相邻修复（issue #23 补充）**：`answerForMe=true` 时 `approval/asked` 不再无条件提前返回；仅 owner 会话由 waterfall 接管，非 owner 会话恢复带 `session` 的 `approval` 通知
 - **文档**：README 更正 TTL 描述（默认 2 分钟、`COOPANION_ASK_TTL_MS`）并补充并行模式开关；顺带修正 `ws` 打包方式与 `dist/` 入库状态的过时说明
-- 测试：`tsc --noEmit` 通过；`vitest` **157 passed**（新增 `tests/prompt-race.test.ts` 14 项与插件回归 10 项）；`dist/index.cjs` 已重建，`verify:dist` 通过
+- 测试：`tsc --noEmit` 通过；`vitest` **160 passed**（新增 `tests/prompt-race.test.ts` 17 项与插件回归 10 项）；`dist/index.cjs` 已重建，`verify:dist` 通过
 
 ## 0.2.32 — 未发布
 

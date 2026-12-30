@@ -4774,7 +4774,10 @@ function racePetWithDesktop(pet, desktop, adapter, onPetWins) {
       if (settled.kind === "value" && adapter.isAnswer(settled.value)) {
         if (done) return;
         done = true;
-        pet.close("cancelled");
+        try {
+          pet.close("cancelled");
+        } catch {
+        }
         try {
           resolve2(adapter.fromDesktop(settled));
         } catch (error) {
@@ -4784,21 +4787,29 @@ function racePetWithDesktop(pet, desktop, adapter, onPetWins) {
       }
       if (petClosed) finishDesktop();
     });
-    pet.result.then((value) => {
-      if (value !== void 0) {
-        if (done) return;
-        done = true;
-        try {
-          onPetWins();
-          resolve2(adapter.fromPet(value));
-        } catch (error) {
-          reject(error);
-        }
-        return;
-      }
+    const petClosedWithoutAnswer = () => {
       petClosed = true;
       if (desktopSettled !== null) finishDesktop();
-    });
+    };
+    pet.result.then(
+      (value) => {
+        if (value !== void 0) {
+          if (done) return;
+          done = true;
+          try {
+            onPetWins();
+            resolve2(adapter.fromPet(value));
+          } catch (error) {
+            reject(error);
+          }
+          return;
+        }
+        petClosedWithoutAnswer();
+      },
+      () => {
+        petClosedWithoutAnswer();
+      }
+    );
   });
 }
 
@@ -5324,7 +5335,12 @@ var plugin_default = {
               pendingAsks.delete(frame.id);
               if (timer !== void 0) clearTimeout(timer);
               signal?.removeEventListener("abort", onAbort);
-              if (outcome !== void 0) petHub?.send({ t: "request-end", id: frame.id, outcome });
+              if (outcome !== void 0) {
+                try {
+                  petHub?.send({ t: "request-end", id: frame.id, outcome });
+                } catch {
+                }
+              }
               settle(value);
             };
             const onAbort = () => finish(void 0, "cancelled");

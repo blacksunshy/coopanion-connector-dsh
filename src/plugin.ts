@@ -968,7 +968,13 @@ export default {
           pendingAsks.delete(frame.id);
           if (timer !== undefined) clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
-          if (outcome !== undefined) petHub?.send({ t: 'request-end', id: frame.id, outcome });
+          if (outcome !== undefined) {
+            try {
+              petHub?.send({ t: 'request-end', id: frame.id, outcome });
+            } catch {
+              // A closing socket must not leave the prompt unresolved.
+            }
+          }
           settle(value);
         };
         const onAbort = (): void => finish(undefined, 'cancelled');

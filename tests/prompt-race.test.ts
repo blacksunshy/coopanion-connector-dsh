@@ -21,6 +21,7 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reje
 function fakePet<T>(): {
   pet: PetPrompt<T>;
   resolve: (value: T | undefined) => void;
+  reject: (reason?: unknown) => void;
   outcomes: string[];
 } {
   const settled = deferred<T | undefined>();
@@ -34,6 +35,7 @@ function fakePet<T>(): {
       },
     },
     resolve: settled.resolve,
+    reject: settled.reject,
     outcomes,
   };
 }
@@ -189,6 +191,36 @@ describe('racePetWithDesktop', () => {
     desktop.resolve({ kind: 'error', error: boom });
     pet.resolve(undefined);
     await expectation;
+  });
+
+  it('treats a rejected pet prompt as a closed pet and lets the desktop answer', async () => {
+    const pet = fakePet<string>();
+    const desktop = deferred<DesktopSettled>();
+    const result = racePetWithDesktop(pet.pet, desktop.promise, stringAdapter, () => {});
+    pet.reject(new Error('pet prompt failed'));
+    await Promise.resolve();
+    desktop.resolve({ kind: 'value', value: 'desktop-ok' });
+    await expect(result).resolves.toBe('desktop-ok');
+  });
+
+  it('surfaces the desktop fallback when the pet prompt rejects and the desktop has no answerer', async () => {
+    const pet = fakePet<string>();
+    const desktop = deferred<DesktopSettled>();
+    const result = racePetWithDesktop(pet.pet, desktop.promise, stringAdapter, () => {});
+    desktop.resolve({ kind: 'value', value: 'unavailable' });
+    pet.reject(new Error('pet prompt failed'));
+    await expect(result).resolves.toBe('unavailable');
+  });
+
+  it('still resolves the desktop answer when withdrawing the pet prompt throws', async () => {
+    const desktop = deferred<DesktopSettled>();
+    const brokenPet: PetPrompt<string> = {
+      result: new Promise<string | undefined>(() => {}),
+      close: () => { throw new Error('close failed'); },
+    };
+    const result = racePetWithDesktop(brokenPet, desktop.promise, stringAdapter, () => {});
+    desktop.resolve({ kind: 'value', value: 'desktop-ok' });
+    await expect(result).resolves.toBe('desktop-ok');
   });
 
   it('rejects when the adapter cannot map the pet answer', async () => {
