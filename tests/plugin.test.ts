@@ -139,6 +139,17 @@ async function until(check: () => boolean, timeoutMs = 3000): Promise<void> {
   throw new Error('condition never held');
 }
 
+/** A promise plus its settlement functions, for a desktop answerer the test controls. */
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (reason?: unknown) => void } {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 /** One live agent as the plugin sees it. */
 function agentOf(id: string, parent?: unknown): { session: { id: string; cwd: string; parent?: unknown }; followup(message: unknown): void; injected: unknown[] } {
   const injected: unknown[] = [];
@@ -177,7 +188,7 @@ describe('the plugin as DSH loads it', () => {
   });
 });
 
-describe('a prompt the pet can answer (discussion #19)', () => {
+describe('a prompt the pet can answer (discussion #19, issue #28)', () => {
   /** The `approval/request` listener the plugin registered, as DSH would call it. */
   type Waterfall = (request: unknown, next: () => Promise<unknown>) => Promise<unknown>;
   const waterfall = (listeners: Map<string, Array<(...args: unknown[]) => void>>, event: string): Waterfall => {
@@ -193,17 +204,21 @@ describe('a prompt the pet can answer (discussion #19)', () => {
     send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
     await until(() => frames.some((frame) => frame.t === 'ready'));
 
+    const desktop = deferred<unknown>();
+    const next = vi.fn(() => desktop.promise);
     const pending = waterfall(listeners, 'approval/request')(
       { agent: { session: { id: 'session-1' } }, toolName: 'shell', reason: 'writes a file' },
-      async () => 'desktop-decided',
+      next,
     );
     await until(() => frames.some((frame) => frame.t === 'request'));
+    expect(next).toHaveBeenCalledTimes(1);
     const request = frames.find((frame) => frame.t === 'request')!;
     expect(request).toMatchObject({ kind: 'approval', tool: 'shell', reason: 'writes a file' });
 
     send({ t: 'answer', id: request.id, decision: 'allowed-once' });
     expect(await pending).toBe('allowed-once');
     await until(() => frames.some((frame) => frame.t === 'request-end' && frame.outcome === 'answered'));
+    desktop.resolve('unavailable');
   });
 
   it('is left to the desktop when the pet never declared answers', async () => {
@@ -228,12 +243,13 @@ describe('a prompt the pet can answer (discussion #19)', () => {
     send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
     await until(() => frames.some((frame) => frame.t === 'ready'));
 
+    const desktop = deferred<unknown>();
     const pending = waterfall(listeners, 'user-questions/request')(
       {
         agent: { session: { id: 'session-1' } },
         questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '甲' }, { label: '乙' }] }],
       },
-      async () => ({ answers: [] }),
+      () => desktop.promise,
     );
     await until(() => frames.some((frame) => frame.t === 'request'));
     const request = frames.find((frame) => frame.t === 'request')!;
@@ -241,6 +257,253 @@ describe('a prompt the pet can answer (discussion #19)', () => {
 
     send({ t: 'answer', id: request.id, answers: [{ id: 'q1', selected: ['乙'] }] });
     expect(await pending).toEqual({ answers: [{ id: 'q1', selected: ['乙'] }] });
+    desktop.resolve({ answers: [] });
+  });
+
+  it('shows the desktop card immediately and withdraws it when the pet answers first', async () => {
+    const { emit, connect, listeners } = await loaded();
+    emit('agent/created', { agent: agentOf('session-1') });
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    const original = new AbortController();
+    const request = {
+      agent: { session: { id: 'session-1' } },
+      toolName: 'pwsh',
+      reason: 'writes a file',
+      signal: original.signal,
+    };
+    let downstreamSignal: AbortSignal | undefined;
+    const desktop = deferred<unknown>();
+    const next = vi.fn(() => {
+      downstreamSignal = request.signal;
+      return desktop.promise;
+    });
+    const pending = waterfall(listeners, 'approval/request')(request, next);
+
+    // The desktop answerer is invoked immediately — the card is not blocked behind the pet.
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(downstreamSignal).toBeDefined();
+    expect(downstreamSignal).not.toBe(original.signal);
+    await until(() => frames.some((frame) => frame.t === 'request'));
+
+    const petRequest = frames.find((frame) => frame.t === 'request')!;
+    send({ t: 'answer', id: petRequest.id, decision: 'allowed-once' });
+    expect(await pending).toBe('allowed-once');
+    // The derived signal is aborted so the gateway cancels the client card; the tool's own
+    // signal is untouched.
+    expect(downstreamSignal!.aborted).toBe(true);
+    expect(original.signal.aborted).toBe(false);
+    await until(() => frames.some((frame) => frame.t === 'request-end' && frame.outcome === 'answered'));
+
+    // A desktop answer arriving late must not change the result.
+    desktop.resolve('rejected');
+    expect(await pending).toBe('allowed-once');
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns the desktop answer and withdraws the pet request when the desktop answers first', async () => {
+    const { emit, connect, listeners } = await loaded();
+    emit('agent/created', { agent: agentOf('session-1') });
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    const desktop = deferred<unknown>();
+    const next = vi.fn(() => desktop.promise);
+    const pending = waterfall(listeners, 'approval/request')(
+      { agent: { session: { id: 'session-1' } }, toolName: 'pwsh', reason: 'writes a file' },
+      next,
+    );
+    await until(() => frames.some((frame) => frame.t === 'request'));
+    const petRequest = frames.find((frame) => frame.t === 'request')!;
+
+    desktop.resolve('rejected');
+    expect(await pending).toBe('rejected');
+    await until(() => frames.some((frame) => frame.t === 'request-end'
+      && frame.id === petRequest.id && frame.outcome === 'cancelled'));
+
+    // A late answer from the pet is noise: the pending request is gone.
+    send({ t: 'answer', id: petRequest.id, decision: 'allowed-once' });
+    await new Promise<void>((done) => setTimeout(done, 60));
+    expect(await pending).toBe('rejected');
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps waiting for the pet when the desktop has no answerer', async () => {
+    const { emit, connect, listeners } = await loaded();
+    emit('agent/created', { agent: agentOf('session-1') });
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    const pending = waterfall(listeners, 'approval/request')(
+      { agent: { session: { id: 'session-1' } }, toolName: 'pwsh', reason: 'writes a file' },
+      async () => 'unavailable',
+    );
+    await until(() => frames.some((frame) => frame.t === 'request'));
+    const petRequest = frames.find((frame) => frame.t === 'request')!;
+    send({ t: 'answer', id: petRequest.id, decision: 'rejected' });
+    expect(await pending).toBe('rejected');
+  });
+
+  it('falls back to serial when COOPANION_ASK_MODE=serial', async () => {
+    vi.stubEnv('COOPANION_ASK_MODE', 'serial');
+    try {
+      const { emit, connect, listeners } = await loaded();
+      emit('agent/created', { agent: agentOf('session-1') });
+      const { frames, send } = await connect();
+      send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+      await until(() => frames.some((frame) => frame.t === 'ready'));
+
+      const next = vi.fn(async () => 'desktop-decided');
+      const pending = waterfall(listeners, 'approval/request')(
+        { agent: { session: { id: 'session-1' } }, toolName: 'pwsh', reason: 'writes a file' },
+        next,
+      );
+      await until(() => frames.some((frame) => frame.t === 'request'));
+      // Serial: the desktop is not offered the prompt while the pet holds it.
+      expect(next).not.toHaveBeenCalled();
+      const petRequest = frames.find((frame) => frame.t === 'request')!;
+      send({ t: 'answer', id: petRequest.id, decision: 'allowed-once' });
+      expect(await pending).toBe('allowed-once');
+      expect(next).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('falls back to serial when the request signal cannot be replaced', async () => {
+    const { emit, connect, listeners } = await loaded();
+    emit('agent/created', { agent: agentOf('session-1') });
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    const request = Object.freeze({
+      agent: { session: { id: 'session-1' } },
+      toolName: 'pwsh',
+      reason: 'writes a file',
+      signal: new AbortController().signal,
+    });
+    const next = vi.fn(async () => 'desktop-decided');
+    const pending = waterfall(listeners, 'approval/request')(request, next);
+    await until(() => frames.some((frame) => frame.t === 'request'));
+    expect(next).not.toHaveBeenCalled();
+    const petRequest = frames.find((frame) => frame.t === 'request')!;
+    send({ t: 'answer', id: petRequest.id, decision: 'allowed-once' });
+    expect(await pending).toBe('allowed-once');
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('offers a question to the desktop and the pet in parallel, and the pet can win', async () => {
+    const { emit, connect, listeners } = await loaded();
+    emit('agent/created', { agent: agentOf('session-1') });
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    const request = {
+      agent: { session: { id: 'session-1' } },
+      questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '甲' }, { label: '乙' }] }],
+      signal: new AbortController().signal,
+    };
+    let downstreamSignal: AbortSignal | undefined;
+    const desktop = deferred<unknown>();
+    const next = vi.fn(() => {
+      downstreamSignal = request.signal;
+      return desktop.promise;
+    });
+    const pending = waterfall(listeners, 'user-questions/request')(request, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    await until(() => frames.some((frame) => frame.t === 'request'));
+    const petRequest = frames.find((frame) => frame.t === 'request')!;
+    send({ t: 'answer', id: petRequest.id, answers: [{ id: 'q1', selected: ['乙'] }] });
+    expect(await pending).toEqual({ answers: [{ id: 'q1', selected: ['乙'] }] });
+    expect(downstreamSignal!.aborted).toBe(true);
+    desktop.resolve({ answers: [] });
+  });
+
+  it('lets the desktop answer a question first and withdraws the pet request', async () => {
+    const { emit, connect, listeners } = await loaded();
+    emit('agent/created', { agent: agentOf('session-1') });
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    const desktop = deferred<unknown>();
+    const pending = waterfall(listeners, 'user-questions/request')(
+      {
+        agent: { session: { id: 'session-1' } },
+        questions: [{ id: 'q1', question: '用哪个方案？', options: [{ label: '甲' }, { label: '乙' }] }],
+      },
+      () => desktop.promise,
+    );
+    await until(() => frames.some((frame) => frame.t === 'request'));
+    const petRequest = frames.find((frame) => frame.t === 'request')!;
+    desktop.resolve({ answers: [{ id: 'q1', selected: ['甲'] }] });
+    expect(await pending).toEqual({ answers: [{ id: 'q1', selected: ['甲'] }] });
+    await until(() => frames.some((frame) => frame.t === 'request-end'
+      && frame.id === petRequest.id && frame.outcome === 'cancelled'));
+  });
+
+  it('expires only the pet prompt at the TTL and keeps waiting for the desktop answer', async () => {
+    vi.stubEnv('COOPANION_ASK_TTL_MS', '15000');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const waitImmediate = async (check: () => boolean): Promise<void> => {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        if (check()) return;
+        await new Promise<void>((done) => setImmediate(done));
+      }
+      throw new Error('condition never held');
+    };
+    try {
+      const { emit, connect, listeners } = await loaded();
+      emit('agent/created', { agent: agentOf('session-1') });
+      const { frames, send } = await connect();
+      send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+      await waitImmediate(() => frames.some((frame) => frame.t === 'ready'));
+
+      const desktop = deferred<unknown>();
+      const pending = waterfall(listeners, 'approval/request')(
+        { agent: { session: { id: 'session-1' } }, toolName: 'pwsh', reason: 'writes a file' },
+        () => desktop.promise,
+      );
+      await waitImmediate(() => frames.some((frame) => frame.t === 'request'));
+      const petRequest = frames.find((frame) => frame.t === 'request')!;
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      await waitImmediate(() => frames.some((frame) => frame.t === 'request-end'
+        && frame.id === petRequest.id && frame.outcome === 'expired'));
+
+      // The desktop card is still answerable after the pet prompt expired.
+      desktop.resolve('allowed-once');
+      expect(await pending).toBe('allowed-once');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('closes the pet prompt on disconnect while the desktop answer still settles the request', async () => {
+    const { emit, connect, listeners } = await loaded();
+    emit('agent/created', { agent: agentOf('session-1') });
+    const { socket, frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    const desktop = deferred<unknown>();
+    const pending = waterfall(listeners, 'approval/request')(
+      { agent: { session: { id: 'session-1' } }, toolName: 'pwsh', reason: 'writes a file' },
+      () => desktop.promise,
+    );
+    await until(() => frames.some((frame) => frame.t === 'request'));
+    socket.close();
+    await new Promise<void>((done) => setTimeout(done, 60));
+    desktop.resolve('allowed-once');
+    expect(await pending).toBe('allowed-once');
   });
 });
 
@@ -1045,5 +1308,26 @@ describe('urgent delivery and approval fan-out (issues #25, #23)', () => {
     expect(frames.find((frame) => frame.t === 'approval')).toMatchObject({
       session: 'session-a', name: 'pwsh', reason: 'writes a file',
     });
+  });
+
+  it('keeps forwarding a non-owner approval notice when the pet takes answers, and does not duplicate the owner one', async () => {
+    const { emit, connect } = await loaded();
+    emit('agent/created', { agent: agentOf('session-a') });
+    emit('agent/created', { agent: agentOf('session-b') });
+    const { frames, send } = await connect();
+    send({ t: 'hello', v: PROTOCOL_VERSION, name: 'Coo', caps: ['answers'] });
+    await until(() => frames.some((frame) => frame.t === 'ready'));
+
+    // session-b is the owner; its approval is offered through the waterfall (`request`), not as a
+    // plain notice. session-a is not the owner, so it still needs the plain notice (issue #23).
+    emit('session/event', { id: 'session-b' }, { type: 'approval/asked', data: { toolName: 'pwsh', reason: 'owner prompt' } });
+    emit('session/event', { id: 'session-a' }, { type: 'approval/asked', data: { toolName: 'pwsh', reason: 'other prompt' } });
+    await until(() => frames.some((frame) => frame.t === 'approval'));
+    expect(frames.find((frame) => frame.t === 'approval')).toMatchObject({
+      session: 'session-a', name: 'pwsh', reason: 'other prompt',
+    });
+    await new Promise<void>((done) => setTimeout(done, 60));
+    expect(frames.filter((frame) => frame.t === 'approval')).toHaveLength(1);
+    expect(frames.some((frame) => frame.t === 'request')).toBe(false);
   });
 });

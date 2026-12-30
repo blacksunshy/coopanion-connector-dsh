@@ -24,6 +24,13 @@ import { argumentNames, assistantText, carriesBridgePrefix, questionTextOf, reas
 import { createConversation, type SessionCommandsLike, type WorkspaceLike } from './new-session.ts';
 import { bridgeLogFiles } from './bridge-log.ts';
 import { checkUpdate, currentVersion, performUpdate, type CheckUpdateResult } from './update.ts';
+import {
+  racePetWithDesktop,
+  resolveAskMode,
+  swapRequestSignal,
+  type DesktopAdapter,
+  type DesktopSettled,
+} from './prompt-race.ts';
 
 /** Kept for the Host's own checks; a person's message may quote the pet's name in either language. */
 const LOOPBACK = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\])(:\d+)?$/i;
@@ -41,6 +48,56 @@ function resolveAskTtl(raw: string | undefined): number {
   if (!Number.isFinite(parsed) || parsed <= 0) return 2 * 60 * 1000;
   return Math.min(Math.max(parsed, 15_000), 30 * 60 * 1000);
 }
+
+type PromptKind = 'approval' | 'question';
+type ApprovalDecision = 'allowed-once' | 'rejected' | 'cancelled';
+type QuestionAnswer = { id: string; selected: string[]; custom?: string };
+
+interface PendingAsk {
+  kind: PromptKind;
+  answer(decision?: ApprovalDecision, answers?: QuestionAnswer[]): boolean;
+  close(outcome: 'expired' | 'cancelled'): void;
+}
+
+interface OpenAsk<T> {
+  readonly result: Promise<T | undefined>;
+  readonly close: (outcome: 'expired' | 'cancelled') => void;
+}
+
+const APPROVAL_DECISIONS = new Set(['allowed-once', 'rejected', 'cancelled']);
+
+/**
+ * DSH's own approval answerer resolves to one of the four vocabulary outcomes. Only a real
+ * decision counts as the desktop answering; `unavailable` (no answerer / delegated / a throwing
+ * listener) leaves the pet as the remaining answerer, exactly as the old serial path did.
+ */
+const approvalAdapter: DesktopAdapter<ApprovalDecision> = {
+  isAnswer: (value) => typeof value === 'string' && APPROVAL_DECISIONS.has(value),
+  fromPet: (value) => value,
+  fromDesktop: (settled) => {
+    if (settled.kind === 'value' && typeof settled.value === 'string' && APPROVAL_DECISIONS.has(settled.value)) {
+      return settled.value;
+    }
+    return 'unavailable';
+  },
+};
+
+interface QuestionBatch { answers: QuestionAnswer[] }
+
+function isQuestionBatch(value: unknown): value is QuestionBatch {
+  const answers = (value as { answers?: unknown } | null | undefined)?.answers;
+  return Array.isArray(answers) && answers.length > 0;
+}
+
+const questionAdapter: DesktopAdapter<QuestionAnswer[]> = {
+  isAnswer: isQuestionBatch,
+  fromPet: (value) => ({ answers: value }),
+  fromDesktop: (settled) => {
+    if (settled.kind === 'value' && isQuestionBatch(settled.value)) return settled.value;
+    if (settled.kind === 'error') throw settled.error;
+    throw new Error('no user-questions answerer accepted the request');
+  },
+};
 
 /**
  * DSH's per-route admission rule. 0.3.0 made "required" the default, so a route that used to be
@@ -728,10 +785,15 @@ export default {
       const logger = root.get('logger') as { warn?(m: string): void } | undefined;
       logger?.warn?.(line);
     });
+    const askModeSetting = resolveAskMode(process.env.COOPANION_ASK_MODE);
     // `root.webServer` is a cordis service accessor: reading it without an inject throws and the
     // whole apply() dies before the try below, taking every registered route with it (issue #9).
     // `get()` is the safe read — undefined when the Host runs no web console.
-    logLine('apply-started', { hasWebServer: Boolean(root.get('webServer')), autoFollow: autoFollowEnabled() });
+    logLine('apply-started', {
+      hasWebServer: Boolean(root.get('webServer')),
+      autoFollow: autoFollowEnabled(),
+      askMode: askModeSetting.mode,
+    });
     const agents = new AgentRegistry();
     // DSH's archive set, read at each ownership decision: an archived Session stays live but every
     // model step proposed for it is rejected, so speaking into one would end as `blocked`.
@@ -763,6 +825,9 @@ export default {
         // a Host without a logger still runs; the notice is not worth failing over
       }
     };
+    if (!askModeSetting.recognized) {
+      log('warn', `COOPANION_ASK_MODE=${JSON.stringify(process.env.COOPANION_ASK_MODE)} is not "parallel" or "serial"; using "parallel"`);
+    }
 
     /** Notices sent while no pet is listening are dropped: a stale turn is worse than a missed one. */
     const notify = (frame: HostFrame): void => {
@@ -856,70 +921,170 @@ export default {
       };
       /**
        * Prompts the pet may answer. Keyed by the id on `request`; an `answer` with the same id
-       * resolves it, and every path that ends a prompt (answer, abort, TTL) sends `request-end`.
+       * resolves it, and every path that ends a prompt (answer, abort, TTL, desktop win) sends
+       * `request-end` exactly once.
        *
        * The TTL matters: a prompt held forever would stall the turn on a pet the person may have
-       * closed, so after the budget the Host hands it back to the desktop answerer. The pet's
-       * socket closing mid-wait does the same immediately — see `onClose` on the hub below.
+       * closed. In parallel mode the desktop card is already on screen, so expiry only withdraws
+       * the pet's copy; in serial mode it hands the prompt back to the desktop answerer. The
+       * pet's socket closing mid-wait does the same immediately — see `onClose` on the hub below.
        */
       const ASK_TTL_MS = resolveAskTtl(process.env.COOPANION_ASK_TTL_MS);
-      const pendingAsks = new Map<string, {
-        kind: 'approval' | 'question';
-        resolve: (value: unknown) => void;
-        timer: NodeJS.Timeout;
-      }>();
+      const ASK_MODE = askModeSetting.mode;
+      const pendingAsks = new Map<string, PendingAsk>();
+      let warnedSignalSwap = false;
 
       /**
-       * Release every prompt the pet is holding back to the desktop answerer. Called when the pet
-       * disconnects so a closed or crashed pet does not leave the DSH turn waiting out the TTL.
+       * Release every prompt the pet is still holding. Called when the pet disconnects so a
+       * closed or crashed pet does not leave the DSH turn waiting out the TTL.
        */
       const handBackPendingAsks = (reason: string): void => {
         if (pendingAsks.size === 0) return;
-        log('info', `handing ${pendingAsks.size} pending prompt(s) back to the desktop: ${reason}`);
-        for (const pending of [...pendingAsks.values()]) pending.resolve(undefined);
+        log('info', `closing ${pendingAsks.size} pending prompt(s) on the pet: ${reason}`);
+        for (const pending of [...pendingAsks.values()]) pending.close('cancelled');
       };
 
       /**
-       * Offer one prompt to the pet and wait for its answer.
-       *
-       * Resolves `undefined` when the pet cannot take it — not connected, not bound, no `answers`
-       * capability, or the TTL ran out — which the caller turns into `next()` so the desktop pane
-       * still shows the prompt. A prompt is never left unresolved without telling the pet.
+       * Offer one prompt to the pet and expose a single close path. `result` resolves with the
+       * pet's validated answer, or `undefined` when the pet gave up (TTL, abort, disconnect, or a
+       * desktop win withdrew it). Every exit sends `request-end` once and clears its timer.
        */
-      const askPet = <T>(
-        kind: 'approval' | 'question',
+      const openAsk = <T>(
+        kind: PromptKind,
         frame: Extract<HostFrame, { t: 'request' }>,
         signal: AbortSignal | undefined,
-      ): Promise<T | undefined> => {
-        if (!hub || !hub.boundState || !hub.capabilities.has('answers')) return Promise.resolve(undefined);
+        session: string,
+      ): OpenAsk<T> => {
+        let settle!: (value: T | undefined) => void;
+        const result = new Promise<T | undefined>((resolve) => { settle = resolve; });
+        let closed = false;
+        let timer: NodeJS.Timeout | undefined;
         // Capture the hub: a reconnect during the wait must not send the answer to a new pet.
         const petHub = hub;
-        return new Promise<T | undefined>((resolve) => {
-          let done = false;
-          const finish = (value: T | undefined): void => {
-            if (done) return;
-            done = true;
-            pendingAsks.delete(frame.id);
-            clearTimeout(timer);
-            signal?.removeEventListener('abort', onAbort);
-            resolve(value);
-          };
-          const onAbort = (): void => {
-            hub?.send({ t: 'request-end', id: frame.id, outcome: 'cancelled' });
-            finish(undefined);
-          };
-          const timer = setTimeout(() => {
-            hub?.send({ t: 'request-end', id: frame.id, outcome: 'expired' });
-            log('info', `the pet did not answer ${kind} ${frame.id} within ${ASK_TTL_MS / 60_000} minutes; handing it back to the desktop`);
-            finish(undefined);
-          }, ASK_TTL_MS);
-          timer.unref?.();
-          pendingAsks.set(frame.id, { kind, resolve: finish as (value: unknown) => void, timer });
-          if (!petHub.send(frame)) {
-            finish(undefined);
-            return;
+
+        const finish = (value: T | undefined, outcome?: 'answered' | 'expired' | 'cancelled'): void => {
+          if (closed) return;
+          closed = true;
+          pendingAsks.delete(frame.id);
+          if (timer !== undefined) clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          if (outcome !== undefined) {
+            try {
+              petHub?.send({ t: 'request-end', id: frame.id, outcome });
+            } catch {
+              // A closing socket must not leave the prompt unresolved.
+            }
           }
-          signal?.addEventListener('abort', onAbort, { once: true });
+          settle(value);
+        };
+        const onAbort = (): void => finish(undefined, 'cancelled');
+        const close = (outcome: 'expired' | 'cancelled'): void => finish(undefined, outcome);
+
+        if (signal?.aborted) {
+          closed = true;
+          settle(undefined);
+          return { result, close };
+        }
+
+        timer = setTimeout(() => {
+          log('info', `the pet did not answer ${kind} ${frame.id} for session ${session} within ${ASK_TTL_MS / 60_000} minutes; handing it back to the desktop`);
+          finish(undefined, 'expired');
+        }, ASK_TTL_MS);
+        timer.unref?.();
+
+        pendingAsks.set(frame.id, {
+          kind,
+          answer: (decision, answers) => {
+            if (closed) return false;
+            // A decision closes an approval, a non-empty batch closes a question; anything else
+            // is a pet that misread the prompt, and leaving it open lets the pet try again.
+            if (kind === 'approval') {
+              if (decision !== 'allowed-once' && decision !== 'rejected' && decision !== 'cancelled') return false;
+              finish(decision as unknown as T, 'answered');
+              return true;
+            }
+            if (!Array.isArray(answers) || answers.length === 0) return false;
+            finish(answers as unknown as T, 'answered');
+            return true;
+          },
+          close,
+        });
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        let sent = false;
+        try {
+          sent = petHub?.send(frame) === true;
+        } catch {
+          sent = false;
+        }
+        if (!sent) finish(undefined);
+        return { result, close };
+      };
+
+      /**
+       * Offer one prompt to the pet. In `parallel` mode the desktop answerer starts first (so its
+       * card renders immediately) and the two answers race; the loser is withdrawn. In `serial`
+       * mode — or when this DSH build will not let the request signal be replaced — the pet holds
+       * the prompt alone until it answers or the TTL hands it back to the desktop.
+       */
+      const offerPrompt = async <T>(opts: {
+        kind: PromptKind;
+        frame: Extract<HostFrame, { t: 'request' }>;
+        record: { signal?: AbortSignal };
+        session: string;
+        next: () => Promise<unknown>;
+        adapter: DesktopAdapter<T>;
+        onPetAnswer: (value: T) => void;
+      }): Promise<unknown> => {
+        const { kind, frame, record, session, next, adapter, onPetAnswer } = opts;
+        const original = record.signal;
+
+        const serial = async (): Promise<unknown> => {
+          const pet = openAsk<T>(kind, frame, original, session);
+          const value = await pet.result;
+          if (value === undefined) return next();
+          onPetAnswer(value);
+          return adapter.fromPet(value);
+        };
+
+        if (ASK_MODE === 'serial') return serial();
+
+        const swap = swapRequestSignal(record, original);
+        if (swap === null) {
+          if (!warnedSignalSwap) {
+            warnedSignalSwap = true;
+            log('warn', 'this DSH build does not let the bridge replace request.signal; offering prompts to the pet serially');
+          }
+          return serial();
+        }
+
+        // Start the desktop answerer first so its card renders immediately, then offer the same
+        // prompt to the pet. Both may answer; racePetWithDesktop makes the first valid answer win.
+        let desktop: Promise<unknown>;
+        try {
+          desktop = Promise.resolve(next());
+        } catch (error) {
+          desktop = Promise.reject(error);
+        }
+        const desktopSettled: Promise<DesktopSettled> = desktop.then(
+          (value) => ({ kind: 'value' as const, value }),
+          (error) => ({ kind: 'error' as const, error }),
+        );
+        // The gateway reads request.signal asynchronously after next(); keep the derived signal
+        // in place until the desktop chain settles so a pet-first answer can withdraw the card.
+        void desktopSettled.then(() => swap.restore());
+
+        const pet = openAsk<T>(kind, frame, original, session);
+        const wrapped: DesktopAdapter<T> = {
+          isAnswer: (value) => adapter.isAnswer(value),
+          fromPet: (value) => {
+            onPetAnswer(value);
+            return adapter.fromPet(value);
+          },
+          fromDesktop: (settled) => adapter.fromDesktop(settled),
+        };
+        return racePetWithDesktop(pet, desktopSettled, wrapped, () => {
+          swap.abort(new Error('the pet answered the prompt'));
         });
       };
 
@@ -1098,15 +1263,7 @@ export default {
         listWorkspaces: () => workspaceRows(),
         answer: (id, decision, answers) => {
           const entry = pendingAsks.get(id);
-          if (!entry) return false;
-          // A decision closes an approval, a non-empty batch closes a question; anything else is
-          // a pet that misread the prompt, and leaving the request open lets it try again.
-          if (entry.kind === 'approval' && decision === undefined) return false;
-          if (entry.kind === 'question' && (answers === undefined || answers.length === 0)) return false;
-          clearTimeout(entry.timer);
-          hub?.send({ t: 'request-end', id, outcome: 'answered' });
-          entry.resolve(entry.kind === 'approval' ? decision : answers);
-          return true;
+          return entry ? entry.answer(decision, answers) : false;
         },
         log,
       });
@@ -1123,12 +1280,18 @@ export default {
        * `next()` passes it to the desktop answerer. Only the pet speaking into the owning
        * conversation may claim it — a subagent's prompt still belongs to the person.
        *
-       * `prepend` runs ahead of the desktop answerer; `global` keeps a plugin reload from leaving
-       * a second listener behind.
+       * `prepend` lets the bridge decide whether the desktop card is shown alongside the pet
+       * (parallel, default) or only after the pet is done (serial). `global` keeps a plugin reload
+       * from leaving a second listener behind.
        */
       root.on('approval/request', (async (request: unknown, next: () => Promise<unknown>) => {
+        let nextCalled = false;
+        const callNext = (): Promise<unknown> => {
+          nextCalled = true;
+          return next();
+        };
         try {
-          if (!petTakesAnswers()) return next();
+          if (!petTakesAnswers()) return callNext();
           const record = (request ?? {}) as {
             agent?: unknown;
             toolName?: unknown;
@@ -1137,24 +1300,32 @@ export default {
             signal?: AbortSignal;
           };
           const session = sessionOf(record.agent);
-          if (!session || session !== agents.ownerSession) return next();
+          if (!session || session !== agents.ownerSession) return callNext();
           const tool = typeof record.toolName === 'string' && record.toolName ? record.toolName : 'tool';
           const reason = typeof record.reason === 'string' && record.reason
             ? record.reason
             : typeof record.displayReason === 'string' ? record.displayReason : '';
-          const decision = await askPet<'allowed-once' | 'rejected' | 'cancelled'>('approval', {
-            t: 'request',
-            id: randomUUID(),
+          return await offerPrompt<ApprovalDecision>({
             kind: 'approval',
-            tool: tool.slice(0, 200),
-            reason: reason.slice(0, 2000),
-          }, record.signal);
-          if (decision === undefined) return next();
-          log('info', `the pet answered approval for ${tool} on ${session}: ${decision}`);
-          return decision;
+            frame: {
+              t: 'request',
+              id: randomUUID(),
+              kind: 'approval',
+              tool: tool.slice(0, 200),
+              reason: reason.slice(0, 2000),
+            },
+            record,
+            session,
+            next: callNext,
+            adapter: approvalAdapter,
+            onPetAnswer: (decision) => log('info', `the pet answered approval for ${tool} on ${session}: ${decision}`),
+          });
         } catch (err) {
           log('warn', `could not offer an approval to the pet: ${(err as Error).message}`);
-          return next();
+          // In parallel mode next() may already have been consumed; calling it again throws
+          // "next() called multiple times". DSH normalizes a thrown answerer to 'unavailable'.
+          if (!nextCalled) return callNext();
+          return 'unavailable';
         }
       }) as never, { global: true, prepend: true } as never);
 
@@ -1164,11 +1335,16 @@ export default {
        * with an index that could drift between the two sides.
        */
       root.on('user-questions/request', (async (request: unknown, next: () => Promise<unknown>) => {
+        let nextCalled = false;
+        const callNext = (): Promise<unknown> => {
+          nextCalled = true;
+          return next();
+        };
         try {
-          if (!petTakesAnswers()) return next();
+          if (!petTakesAnswers()) return callNext();
           const record = (request ?? {}) as { agent?: unknown; questions?: unknown; signal?: AbortSignal };
           const session = sessionOf(record.agent);
-          if (!session || session !== agents.ownerSession) return next();
+          if (!session || session !== agents.ownerSession) return callNext();
           const questions = Array.isArray(record.questions) ? record.questions : [];
           const offered = questions.slice(0, 8).flatMap((raw) => {
             const row = (raw ?? {}) as {
@@ -1201,19 +1377,25 @@ export default {
               ...(typeof row.multiSelect === 'boolean' ? { multiSelect: row.multiSelect } : {}),
             }];
           });
-          if (offered.length === 0) return next();
-          const answers = await askPet<Array<{ id: string; selected: string[]; custom?: string }>>('question', {
-            t: 'request',
-            id: randomUUID(),
+          if (offered.length === 0) return callNext();
+          return await offerPrompt<QuestionAnswer[]>({
             kind: 'question',
-            questions: offered,
-          }, record.signal);
-          if (answers === undefined || answers.length === 0) return next();
-          log('info', `the pet answered ${answers.length} question(s) on ${session}`);
-          return { answers };
+            frame: {
+              t: 'request',
+              id: randomUUID(),
+              kind: 'question',
+              questions: offered,
+            },
+            record,
+            session,
+            next: callNext,
+            adapter: questionAdapter,
+            onPetAnswer: (answers) => log('info', `the pet answered ${answers.length} question(s) on ${session}`),
+          });
         } catch (err) {
           log('warn', `could not offer a question to the pet: ${(err as Error).message}`);
-          return next();
+          if (!nextCalled) return callNext();
+          throw err;
         }
       }) as never, { global: true, prepend: true } as never);
 
@@ -1390,6 +1572,7 @@ export default {
             pid: process.pid,
             session: facts?.session ?? null,
             forwarding: agents.forwarding,
+            askMode: ASK_MODE,
             updateInfo: lastCheck ? {
               hasUpdate: lastCheck.hasUpdate,
               current: lastCheck.current,
@@ -1726,8 +1909,10 @@ export default {
       // on its own (issue #23). Forward every session's approval, and name the session on the
       // frame so the pet can tell them apart.
       if (event?.type === 'approval/asked') {
-        // The `approval/request` waterfall already offered this prompt to an answering pet.
-        if (petTakesAnswers()) return;
+        // The `approval/request` waterfall only offers the prompt to the pet when this is the
+        // owner session. Other sessions still need the plain notice, even when the pet can
+        // answer (issue #23).
+        if (petTakesAnswers() && id === agents.ownerSession) return;
         notify({
           t: 'approval',
           session: id,
@@ -2026,4 +2211,3 @@ function occupancyOf(host: { get(name: string): unknown }, agent: unknown): { us
   if (used === undefined || used > size) return {};
   return { used, size };
 }
-

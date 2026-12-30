@@ -4705,6 +4705,114 @@ async function performUpdate() {
   }
 }
 
+// src/prompt-race.ts
+function resolveAskMode(raw) {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (value === "" || value === "parallel" || value === "on" || value === "1" || value === "true") {
+    return { mode: "parallel", recognized: true };
+  }
+  if (value === "serial" || value === "off" || value === "0" || value === "false") {
+    return { mode: "serial", recognized: true };
+  }
+  return { mode: "parallel", recognized: false };
+}
+function swapRequestSignal(record, original) {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(record, "signal");
+    if (descriptor !== void 0) {
+      const accessor = descriptor.get !== void 0 || descriptor.set !== void 0;
+      if (accessor ? descriptor.set === void 0 || descriptor.configurable === false : descriptor.writable === false) {
+        return null;
+      }
+    } else if (!Object.isExtensible(record)) {
+      return null;
+    }
+    const controller = new AbortController();
+    const forward = () => {
+      controller.abort(original?.reason ?? new Error("prompt aborted"));
+    };
+    if (original !== void 0) {
+      if (original.aborted) forward();
+      else original.addEventListener("abort", forward, { once: true });
+    }
+    if (!Reflect.set(record, "signal", controller.signal) || record.signal !== controller.signal) {
+      original?.removeEventListener("abort", forward);
+      return null;
+    }
+    return {
+      signal: controller.signal,
+      abort: (reason2) => controller.abort(reason2),
+      restore: () => {
+        original?.removeEventListener("abort", forward);
+        try {
+          if (descriptor === void 0) Reflect.deleteProperty(record, "signal");
+          else Object.defineProperty(record, "signal", descriptor);
+        } catch {
+        }
+      }
+    };
+  } catch {
+    return null;
+  }
+}
+function racePetWithDesktop(pet, desktop, adapter, onPetWins) {
+  return new Promise((resolve2, reject) => {
+    let done = false;
+    let desktopSettled = null;
+    let petClosed = false;
+    const finishDesktop = () => {
+      if (done || desktopSettled === null) return;
+      done = true;
+      try {
+        resolve2(adapter.fromDesktop(desktopSettled));
+      } catch (error) {
+        reject(error);
+      }
+    };
+    desktop.then((settled) => {
+      desktopSettled = settled;
+      if (settled.kind === "value" && adapter.isAnswer(settled.value)) {
+        if (done) return;
+        done = true;
+        try {
+          pet.close("cancelled");
+        } catch {
+        }
+        try {
+          resolve2(adapter.fromDesktop(settled));
+        } catch (error) {
+          reject(error);
+        }
+        return;
+      }
+      if (petClosed) finishDesktop();
+    });
+    const petClosedWithoutAnswer = () => {
+      petClosed = true;
+      if (desktopSettled !== null) finishDesktop();
+    };
+    pet.result.then(
+      (value) => {
+        if (value !== void 0) {
+          if (done) return;
+          done = true;
+          try {
+            onPetWins();
+            resolve2(adapter.fromPet(value));
+          } catch (error) {
+            reject(error);
+          }
+          return;
+        }
+        petClosedWithoutAnswer();
+      },
+      () => {
+        petClosedWithoutAnswer();
+      }
+    );
+  });
+}
+
 // src/plugin.ts
 var LOOPBACK = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[::1\])(:\d+)?$/i;
 function resolveAskTtl(raw) {
@@ -4712,6 +4820,30 @@ function resolveAskTtl(raw) {
   if (!Number.isFinite(parsed) || parsed <= 0) return 2 * 60 * 1e3;
   return Math.min(Math.max(parsed, 15e3), 30 * 60 * 1e3);
 }
+var APPROVAL_DECISIONS = /* @__PURE__ */ new Set(["allowed-once", "rejected", "cancelled"]);
+var approvalAdapter = {
+  isAnswer: (value) => typeof value === "string" && APPROVAL_DECISIONS.has(value),
+  fromPet: (value) => value,
+  fromDesktop: (settled) => {
+    if (settled.kind === "value" && typeof settled.value === "string" && APPROVAL_DECISIONS.has(settled.value)) {
+      return settled.value;
+    }
+    return "unavailable";
+  }
+};
+function isQuestionBatch(value) {
+  const answers = value?.answers;
+  return Array.isArray(answers) && answers.length > 0;
+}
+var questionAdapter = {
+  isAnswer: isQuestionBatch,
+  fromPet: (value) => ({ answers: value }),
+  fromDesktop: (settled) => {
+    if (settled.kind === "value" && isQuestionBatch(settled.value)) return settled.value;
+    if (settled.kind === "error") throw settled.error;
+    throw new Error("no user-questions answerer accepted the request");
+  }
+};
 var PLUGIN_NAME = "coopanion-connector-dsh";
 var AUTO_CHECK_INTERVAL_MS = 30 * 60 * 1e3;
 var AUTO_CHECK_INITIAL_DELAY_MS = 30 * 1e3;
@@ -5105,7 +5237,12 @@ var plugin_default = {
       const logger = root.get("logger");
       logger?.warn?.(line);
     });
-    logLine("apply-started", { hasWebServer: Boolean(root.get("webServer")), autoFollow: autoFollowEnabled() });
+    const askModeSetting = resolveAskMode(process.env.COOPANION_ASK_MODE);
+    logLine("apply-started", {
+      hasWebServer: Boolean(root.get("webServer")),
+      autoFollow: autoFollowEnabled(),
+      askMode: askModeSetting.mode
+    });
     const agents = new AgentRegistry();
     agents.setArchivedCheck((id) => {
       const registry = root.get("workspaceRegistry");
@@ -5128,6 +5265,9 @@ var plugin_default = {
       } catch {
       }
     };
+    if (!askModeSetting.recognized) {
+      log("warn", `COOPANION_ASK_MODE=${JSON.stringify(process.env.COOPANION_ASK_MODE)} is not "parallel" or "serial"; using "parallel"`);
+    }
     const notify = (frame) => {
       hub?.send(frame);
     };
@@ -5173,41 +5313,114 @@ var plugin_default = {
             return rescanning;
           };
           const ASK_TTL_MS = resolveAskTtl(process.env.COOPANION_ASK_TTL_MS);
+          const ASK_MODE = askModeSetting.mode;
           const pendingAsks = /* @__PURE__ */ new Map();
+          let warnedSignalSwap = false;
           const handBackPendingAsks = (reason2) => {
             if (pendingAsks.size === 0) return;
-            log("info", `handing ${pendingAsks.size} pending prompt(s) back to the desktop: ${reason2}`);
-            for (const pending2 of [...pendingAsks.values()]) pending2.resolve(void 0);
+            log("info", `closing ${pendingAsks.size} pending prompt(s) on the pet: ${reason2}`);
+            for (const pending2 of [...pendingAsks.values()]) pending2.close("cancelled");
           };
-          const askPet = (kind, frame, signal) => {
-            if (!hub || !hub.boundState || !hub.capabilities.has("answers")) return Promise.resolve(void 0);
+          const openAsk = (kind, frame, signal, session) => {
+            let settle;
+            const result = new Promise((resolve2) => {
+              settle = resolve2;
+            });
+            let closed = false;
+            let timer;
             const petHub = hub;
-            return new Promise((resolve2) => {
-              let done = false;
-              const finish = (value) => {
-                if (done) return;
-                done = true;
-                pendingAsks.delete(frame.id);
-                clearTimeout(timer);
-                signal?.removeEventListener("abort", onAbort);
-                resolve2(value);
-              };
-              const onAbort = () => {
-                hub?.send({ t: "request-end", id: frame.id, outcome: "cancelled" });
-                finish(void 0);
-              };
-              const timer = setTimeout(() => {
-                hub?.send({ t: "request-end", id: frame.id, outcome: "expired" });
-                log("info", `the pet did not answer ${kind} ${frame.id} within ${ASK_TTL_MS / 6e4} minutes; handing it back to the desktop`);
-                finish(void 0);
-              }, ASK_TTL_MS);
-              timer.unref?.();
-              pendingAsks.set(frame.id, { kind, resolve: finish, timer });
-              if (!petHub.send(frame)) {
-                finish(void 0);
-                return;
+            const finish = (value, outcome) => {
+              if (closed) return;
+              closed = true;
+              pendingAsks.delete(frame.id);
+              if (timer !== void 0) clearTimeout(timer);
+              signal?.removeEventListener("abort", onAbort);
+              if (outcome !== void 0) {
+                try {
+                  petHub?.send({ t: "request-end", id: frame.id, outcome });
+                } catch {
+                }
               }
-              signal?.addEventListener("abort", onAbort, { once: true });
+              settle(value);
+            };
+            const onAbort = () => finish(void 0, "cancelled");
+            const close = (outcome) => finish(void 0, outcome);
+            if (signal?.aborted) {
+              closed = true;
+              settle(void 0);
+              return { result, close };
+            }
+            timer = setTimeout(() => {
+              log("info", `the pet did not answer ${kind} ${frame.id} for session ${session} within ${ASK_TTL_MS / 6e4} minutes; handing it back to the desktop`);
+              finish(void 0, "expired");
+            }, ASK_TTL_MS);
+            timer.unref?.();
+            pendingAsks.set(frame.id, {
+              kind,
+              answer: (decision, answers) => {
+                if (closed) return false;
+                if (kind === "approval") {
+                  if (decision !== "allowed-once" && decision !== "rejected" && decision !== "cancelled") return false;
+                  finish(decision, "answered");
+                  return true;
+                }
+                if (!Array.isArray(answers) || answers.length === 0) return false;
+                finish(answers, "answered");
+                return true;
+              },
+              close
+            });
+            signal?.addEventListener("abort", onAbort, { once: true });
+            let sent = false;
+            try {
+              sent = petHub?.send(frame) === true;
+            } catch {
+              sent = false;
+            }
+            if (!sent) finish(void 0);
+            return { result, close };
+          };
+          const offerPrompt = async (opts) => {
+            const { kind, frame, record, session, next, adapter, onPetAnswer } = opts;
+            const original = record.signal;
+            const serial = async () => {
+              const pet3 = openAsk(kind, frame, original, session);
+              const value = await pet3.result;
+              if (value === void 0) return next();
+              onPetAnswer(value);
+              return adapter.fromPet(value);
+            };
+            if (ASK_MODE === "serial") return serial();
+            const swap = swapRequestSignal(record, original);
+            if (swap === null) {
+              if (!warnedSignalSwap) {
+                warnedSignalSwap = true;
+                log("warn", "this DSH build does not let the bridge replace request.signal; offering prompts to the pet serially");
+              }
+              return serial();
+            }
+            let desktop;
+            try {
+              desktop = Promise.resolve(next());
+            } catch (error) {
+              desktop = Promise.reject(error);
+            }
+            const desktopSettled = desktop.then(
+              (value) => ({ kind: "value", value }),
+              (error) => ({ kind: "error", error })
+            );
+            void desktopSettled.then(() => swap.restore());
+            const pet2 = openAsk(kind, frame, original, session);
+            const wrapped = {
+              isAnswer: (value) => adapter.isAnswer(value),
+              fromPet: (value) => {
+                onPetAnswer(value);
+                return adapter.fromPet(value);
+              },
+              fromDesktop: (settled) => adapter.fromDesktop(settled)
+            };
+            return racePetWithDesktop(pet2, desktopSettled, wrapped, () => {
+              swap.abort(new Error("the pet answered the prompt"));
             });
           };
           const pet = new PetHub({
@@ -5350,13 +5563,7 @@ var plugin_default = {
             listWorkspaces: () => workspaceRows(),
             answer: (id, decision, answers) => {
               const entry = pendingAsks.get(id);
-              if (!entry) return false;
-              if (entry.kind === "approval" && decision === void 0) return false;
-              if (entry.kind === "question" && (answers === void 0 || answers.length === 0)) return false;
-              clearTimeout(entry.timer);
-              hub?.send({ t: "request-end", id, outcome: "answered" });
-              entry.resolve(entry.kind === "approval" ? decision : answers);
-              return true;
+              return entry ? entry.answer(decision, answers) : false;
             },
             log
           });
@@ -5366,34 +5573,50 @@ var plugin_default = {
             return typeof session?.id === "string" ? session.id : "";
           };
           root.on("approval/request", (async (request, next) => {
+            let nextCalled = false;
+            const callNext = () => {
+              nextCalled = true;
+              return next();
+            };
             try {
-              if (!petTakesAnswers()) return next();
+              if (!petTakesAnswers()) return callNext();
               const record = request ?? {};
               const session = sessionOf(record.agent);
-              if (!session || session !== agents.ownerSession) return next();
+              if (!session || session !== agents.ownerSession) return callNext();
               const tool = typeof record.toolName === "string" && record.toolName ? record.toolName : "tool";
               const reason2 = typeof record.reason === "string" && record.reason ? record.reason : typeof record.displayReason === "string" ? record.displayReason : "";
-              const decision = await askPet("approval", {
-                t: "request",
-                id: (0, import_node_crypto.randomUUID)(),
+              return await offerPrompt({
                 kind: "approval",
-                tool: tool.slice(0, 200),
-                reason: reason2.slice(0, 2e3)
-              }, record.signal);
-              if (decision === void 0) return next();
-              log("info", `the pet answered approval for ${tool} on ${session}: ${decision}`);
-              return decision;
+                frame: {
+                  t: "request",
+                  id: (0, import_node_crypto.randomUUID)(),
+                  kind: "approval",
+                  tool: tool.slice(0, 200),
+                  reason: reason2.slice(0, 2e3)
+                },
+                record,
+                session,
+                next: callNext,
+                adapter: approvalAdapter,
+                onPetAnswer: (decision) => log("info", `the pet answered approval for ${tool} on ${session}: ${decision}`)
+              });
             } catch (err) {
               log("warn", `could not offer an approval to the pet: ${err.message}`);
-              return next();
+              if (!nextCalled) return callNext();
+              return "unavailable";
             }
           }), { global: true, prepend: true });
           root.on("user-questions/request", (async (request, next) => {
+            let nextCalled = false;
+            const callNext = () => {
+              nextCalled = true;
+              return next();
+            };
             try {
-              if (!petTakesAnswers()) return next();
+              if (!petTakesAnswers()) return callNext();
               const record = request ?? {};
               const session = sessionOf(record.agent);
-              if (!session || session !== agents.ownerSession) return next();
+              if (!session || session !== agents.ownerSession) return callNext();
               const questions = Array.isArray(record.questions) ? record.questions : [];
               const offered = questions.slice(0, 8).flatMap((raw) => {
                 const row = raw ?? {};
@@ -5415,19 +5638,25 @@ var plugin_default = {
                   ...typeof row.multiSelect === "boolean" ? { multiSelect: row.multiSelect } : {}
                 }];
               });
-              if (offered.length === 0) return next();
-              const answers = await askPet("question", {
-                t: "request",
-                id: (0, import_node_crypto.randomUUID)(),
+              if (offered.length === 0) return callNext();
+              return await offerPrompt({
                 kind: "question",
-                questions: offered
-              }, record.signal);
-              if (answers === void 0 || answers.length === 0) return next();
-              log("info", `the pet answered ${answers.length} question(s) on ${session}`);
-              return { answers };
+                frame: {
+                  t: "request",
+                  id: (0, import_node_crypto.randomUUID)(),
+                  kind: "question",
+                  questions: offered
+                },
+                record,
+                session,
+                next: callNext,
+                adapter: questionAdapter,
+                onPetAnswer: (answers) => log("info", `the pet answered ${answers.length} question(s) on ${session}`)
+              });
             } catch (err) {
               log("warn", `could not offer a question to the pet: ${err.message}`);
-              return next();
+              if (!nextCalled) return callNext();
+              throw err;
             }
           }), { global: true, prepend: true });
           let lastCheck = null;
@@ -5553,6 +5782,7 @@ var plugin_default = {
                 pid: process.pid,
                 session: facts?.session ?? null,
                 forwarding: agents.forwarding,
+                askMode: ASK_MODE,
                 updateInfo: lastCheck ? {
                   hasUpdate: lastCheck.hasUpdate,
                   current: lastCheck.current,
@@ -5818,7 +6048,7 @@ var plugin_default = {
         }
       }
       if (event?.type === "approval/asked") {
-        if (petTakesAnswers()) return;
+        if (petTakesAnswers() && id === agents.ownerSession) return;
         notify({
           t: "approval",
           session: id,
